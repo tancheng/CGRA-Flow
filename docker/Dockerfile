@@ -7,7 +7,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     YOSYS_EXE="/OpenROAD-flow-scripts/tools/install/yosys/bin/yosys" \
     OPENROAD_EXE="/OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad" \
     LLVM_RELEASE_URL="https://github.com/tancheng/CGRA-Flow/releases/download/LLVM%406146a88/llvm-project-6146a88-prebuild.tar.xz" \
-    GO_VERSION="1.22.1"
+    GO_VERSION="1.24.3"
 
 ENV PATH="/WORK_REPO/CGRA-Flow/tools/sv2v/bin:$PATH"
 ENV PATH="/WORK_REPO/CGRA-Flow/tools/OpenROAD-flow-scripts/tools/install/OpenROAD/bin:$PATH"
@@ -53,7 +53,7 @@ RUN wget https://github.com/tancheng/pymtl-verilator/raw/master/verilator-travis
 # Python Environment Setup
 RUN python3.11 -m venv /WORK_REPO/venv \
     && source /WORK_REPO/venv/bin/activate \
-    && pip3 install --no-cache-dir py==1.11.0 wheel py-markdown-table pillow customtkinter PyYAML lit requests \
+    && pip3 install --no-cache-dir py==1.11.0 wheel py-markdown-table pillow customtkinter PyYAML "lit==18.1.8" requests \
     && pip3 install --no-cache-dir -U git+https://github.com/tancheng/pymtl3.1@yo-struct-list-fix \
     && cd /WORK_REPO/CGRA-Flow/tools/mflowgen && pip3 install -e . \
     && rm -rf /root/.cache/pip
@@ -74,12 +74,8 @@ RUN cd /WORK_REPO \
 
 # Build dataflow
 RUN source /WORK_REPO/venv/bin/activate && \
-    cd /WORK_REPO/CGRA-Flow/dataflow && \
-    mkdir -p build && cd build \
-    && cmake -G Ninja .. \
-      -DCMAKE_PREFIX_PATH=/WORK_REPO/llvm-project \
-      -DCMAKE_CXX_FLAGS="-std=c++17" \
-    && ninja
+    cd /WORK_REPO/CGRA-Flow && \
+    LLVM_DIR_ROOT=/WORK_REPO/llvm-project ./scripts/build_dataflow.sh
 
 # Install dependencies for dataflow testing (torch, torch-mlir, numpy)
 RUN source /WORK_REPO/venv/bin/activate && \

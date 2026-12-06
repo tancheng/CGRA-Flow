@@ -18,8 +18,18 @@ from common.cgra_param_spm import ParamSPM
 from common.cgra_param_link import ParamLink
 from common.cgra_param import CGRAParam
 from common.cgra_multi_param import MultiCGRAParam
-from common.arch_yaml import build_neura_arch_dict, dump_yaml
+from common.arch_yaml import FlowList, build_neura_arch_dict, build_vector_cgra_arch_dict, dump_yaml
 from common.neura_compiler import NeuraCompiler, NeuraCompilerError
+from ui.runners import (
+    parse_yosys_area,
+    prepare_openroad_files,
+    run_cacti_estimation,
+    run_openroad_flow,
+    run_rtl_tests,
+)
+from ui.schedule_renderer import apply_schedule_to_cgra, render_schedule_on_canvas
+from ui.theme import get_theme_palette
+from ui.widgets import ToolTip, create_tooltip as CreateToolTip, schedule_ui_call, set_entry_value
 import customtkinter
 from PIL import Image, ImageTk, ImageFile
 
@@ -28,36 +38,27 @@ import argparse
 parser = argparse.ArgumentParser()
 parser.add_argument("--theme")
 args = parser.parse_args()
-customtkinter.set_appearance_mode("dark")  # Modes: system (default), light, dark
-customtkinter.set_default_color_theme("dark-blue")  # Themes: blue (default), dark-blue, green
-# CANVAS_BG_COLOR = "#2B2B2B"
-CANVAS_BG_COLOR = "#212121"
-CANVAS_LINE_COLOR = "white"
-MULTI_CGRA_FRAME_COLOR = "#14375E"
-MULTI_CGRA_TILE_COLOR = "#1F538D"
-MULTI_CGRA_TXT_COLOR = "white"
-MULTI_CGRA_SELECTED_COLOR = "lightblue"
 
-if args.theme:
-    # print(f'Input theme argument: {args.theme}')
-    if args.theme == 'light':
-        customtkinter.set_appearance_mode("light")  # Modes: system (default), light, dark
-        customtkinter.set_default_color_theme("dark-blue")  # Themes: blue (default), dark-blue, green
-        CANVAS_BG_COLOR = "#E5E5E5"
-        CANVAS_LINE_COLOR = "black"
-        MULTI_CGRA_FRAME_COLOR = "#325882"
-        MULTI_CGRA_TILE_COLOR = "#3A7EBF"
-        MULTI_CGRA_TXT_COLOR = "black"
+theme_palette = get_theme_palette(args.theme)
+customtkinter.set_appearance_mode(theme_palette.appearance_mode)
+customtkinter.set_default_color_theme(theme_palette.color_theme)
+
+CANVAS_BG_COLOR = theme_palette.canvas_bg
+CANVAS_LINE_COLOR = theme_palette.canvas_line
+MULTI_CGRA_FRAME_COLOR = theme_palette.multi_cgra_frame
+MULTI_CGRA_TILE_COLOR = theme_palette.multi_cgra_tile
+MULTI_CGRA_TXT_COLOR = theme_palette.multi_cgra_txt
+MULTI_CGRA_SELECTED_COLOR = theme_palette.multi_cgra_selected
 
 from VectorCGRA.cgra.test.CgraTemplateRTL_test import test_cgra_universal
 from VectorCGRA.multi_cgra.test.MeshMultiCgraTemplateRTL_test import test_mesh_multi_cgra_universal, test_simplified_multi_cgra
 
-# importing module
 import logging
 
-# Create and configure logger
 logging.basicConfig(level=logging.DEBUG,
                     format='%(asctime)s - %(levelname)s - %(filename)s:%(lineno)d - %(message)s')
+
+REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 
 
 def window_size(window, width, height):
@@ -83,66 +84,10 @@ synthesisRunning = False
 constraintFilePath = ""
 configFilePath = ""
 
-mapped_tile_color_list = ['#FFF113', '#75D561', '#F2CB67', '#FFAC73', '#F3993A', '#B3FF04', '#C2FFFF']
+mapped_tile_color_list = list(theme_palette.mapped_tile_colors)
 
 processOptions = tkinter.StringVar()
 processOptions.set("asap7")
-
-
-# TODO: Removes this and uses MultiCGRAParams.py
-class CgraOfMultiCgra:
-    def __init__(s, cgraId, xStartPos, yStartPos, tileRows, tileCols):
-        s.cgraId = cgraId
-        s.xStartPos = xStartPos
-        s.yStartPos = yStartPos
-        s.tileRows = tileRows
-        s.tileCols = tileCols
-
-
-class ToolTip(object):
-
-    def __init__(self, widget):
-        self.widget = widget
-        self.tipwindow = None
-        self.id = None
-        self.x = self.y = 0
-
-    def showtip(self, text):
-        "Display text in tooltip window"
-        self.text = text
-        if self.tipwindow or not self.text:
-            return
-        x, y, cx, cy = self.widget.bbox("insert")
-        x = x + self.widget.winfo_rootx() + 57
-        y = y + cy + self.widget.winfo_rooty() + 27
-        # self.tipwindow = tw = tkinter.Toplevel(self.widget)
-        self.tipwindow = tw = customtkinter.CTkToplevel(self.widget)
-        tw.wm_overrideredirect(1)
-        tw.wm_geometry("+%d+%d" % (x, y))
-        # label = tkinter.Label(tw, text=self.text, justify=tkinter.LEFT,
-        #                       background="#ffffe0", relief=tkinter.SOLID, borderwidth=1,
-        #                       font=("tahoma", "8", "normal"))
-        label = customtkinter.CTkLabel(tw, text=self.text)
-        label.pack(ipadx=1)
-
-    def hidetip(self):
-        tw = self.tipwindow
-        self.tipwindow = None
-        if tw:
-            tw.destroy()
-
-
-def CreateToolTip(widget, text):
-    toolTip = ToolTip(widget)
-
-    def enter(event):
-        toolTip.showtip(text)
-
-    def leave(event):
-        toolTip.hidetip()
-
-    widget.bind('<Enter>', enter)
-    widget.bind('<Leave>', leave)
 
 
 def clickTile(ID):
@@ -711,25 +656,21 @@ def clickSPMPortEnable():
 
 
 def clickEntireTileCheckbutton():
+    tile = selectedCgraParam.getTileOfID(selectedCgraParam.targetTileID)
+    if tile is None:
+        return
     if entireTileCheckVar.get() == 1:
-
         for fuType in fuTypeList:
             fuCheckVars[fuType].set(0)
-            tile = selectedCgraParam.getTileOfID(selectedCgraParam.targetTileID)
             tile.fuDict[fuType] = 0
-            # clickFuCheckbutton(fuType)
             fuCheckbuttons[fuType].configure(state="disabled")
-
-        selectedCgraParam.getTileOfID(selectedCgraParam.targetTileID).disabled = True
+        tile.disabled = True
     else:
+        tile.disabled = False
         for fuType in fuTypeList:
-            fuCheckVars[fuType].set(0)
-            tile = selectedCgraParam.getTileOfID(selectedCgraParam.targetTileID)
-            tile.fuDict[fuType] = 0
-            # clickFuCheckbutton(fuType)
+            fuCheckVars[fuType].set(1)
+            tile.fuDict[fuType] = 1
             fuCheckbuttons[fuType].configure(state="normal")
-
-        # cgraParam.getTileOfID(cgraParam.targetTileID).disabled = False
 
 
 def clickFuCheckbutton(fuType):
@@ -762,12 +703,9 @@ def clickUpdate(root):
 
     multiCgraParam.cgras[multiCgraParam.selected_row][multiCgraParam.selected_col] = selectedCgraParam
 
-    # dataSPM = ParamSPM(MEM_WIDTH, rows, rows)
-    # cgraParam.initDataSPM(dataSPM)
-
     create_cgra_pannel(root, rows, columns)
 
-    # kernel related information and be kept to avoid redundant compilation
+    # Keep kernel-related information to avoid redundant compilation.
     selectedCgraParam.updateMemSize(configMemSize, dataMemSize)
     selectedCgraParam.updateTiles()
     selectedCgraParam.updateLinks()
@@ -783,13 +721,12 @@ def clickUpdate(root):
     selectedCgraParam.verilogDone = False
 
     widgets["verilogText"].delete("1.0", tkinter.END)
-    widgets["resMIIEntry"].delete(0, tkinter.END)
     if len(selectedCgraParam.getValidTiles()) > 0 and selectedCgraParam.DFGNodeCount > 0:
         selectedCgraParam.resMII = math.ceil(
             (selectedCgraParam.DFGNodeCount + 0.0) / len(selectedCgraParam.getValidTiles())) // 1
-        widgets["resMIIEntry"].insert(0, selectedCgraParam.resMII)
+        set_entry_value(widgets["resMIIEntry"], selectedCgraParam.resMII)
     else:
-        widgets["resMIIEntry"].insert(0, 0)
+        set_entry_value(widgets["resMIIEntry"], 0)
 
 
 def clickReset(root):
@@ -815,27 +752,11 @@ def clickReset(root):
     selectedCgraParam.resetTiles()
     selectedCgraParam.enableAllTemplateLinks()
     selectedCgraParam.resetLinks()
-
     selectedCgraParam.updateSpmOutlinks()
 
     create_cgra_pannel(root, rows, columns)
 
-    # for _ in range(cgraParam.rows):
-    #     widgets["spmEnabledListbox"].delete(0)
-    #     widgets["spmDisabledListbox"].delete(0)
-
-    # widgets['spmOutlinksSwitches'] = []
-    # spmOutlinksSwitches = []
-    # spmConfigPannel = widgets["spmConfigPannel"]
-    # for port in cgraParam.dataSPM.outLinks:
-    #     switch = customtkinter.CTkSwitch(spmConfigPannel, text=f"link {port}", command=switchDataSPMOutLinks)
-    #     if not cgraParam.dataSPM.outLinks[port].disabled:
-    #         switch.select()
-    #     switch.pack(pady=(5, 10))
-    #     spmOutlinksSwitches.insert(0, switch)
-    # widgets['spmOutlinksSwitches'] = spmOutlinksSwitches
-
-    # kernel related information and be kept to avoid redundant compilation
+    # Keep kernel-related information to avoid redundant compilation.
     selectedCgraParam.targetAppName = oldCGRA.targetAppName
     selectedCgraParam.compilationDone = oldCGRA.compilationDone
     selectedCgraParam.targetKernels = oldCGRA.targetKernels
@@ -843,224 +764,61 @@ def clickReset(root):
     selectedCgraParam.DFGNodeCount = oldCGRA.DFGNodeCount
     selectedCgraParam.recMII = oldCGRA.recMII
 
-    widgets["verilogText"].delete(0, tkinter.END)
-    widgets["resMIIEntry"].delete(0, tkinter.END)
+    widgets["verilogText"].delete("1.0", tkinter.END)
     if len(selectedCgraParam.getValidTiles()) > 0 and selectedCgraParam.DFGNodeCount > 0:
         selectedCgraParam.resMII = math.ceil(
             (selectedCgraParam.DFGNodeCount + 0.0) / len(selectedCgraParam.getValidTiles())) // 1
-        widgets["resMIIEntry"].insert(0, selectedCgraParam.resMII)
+        set_entry_value(widgets["resMIIEntry"], selectedCgraParam.resMII)
     else:
-        widgets["resMIIEntry"].insert(0, 0)
-
-# Customizes class to force flow style dump.
-class FlowList(list):
-    pass
+        set_entry_value(widgets["resMIIEntry"], 0)
 
 
-import yaml
-def flow_list_representer(dumper, data):
-    return dumper.represent_sequence('tag:yaml.org,2002:seq', data, flow_style=True)
-# Forces dumping the FlowList in the flow style.
-yaml.add_representer(FlowList, flow_list_representer)
-
-def dumpArchYaml(yamlPath = 'arch.yaml'):
-    """
-    Dumps the architecture to a YAML file.
-    The default path is `build/arch.yaml`.
-    """
-    # Extract values from widgets
-    # Multi-CGRA Defaults
+def dumpArchYaml(yamlPath='arch.yaml'):
+    """Dumps the Multi-CGRA architecture to a VectorCGRA-compatible YAML file."""
     topo = widgets["topologyVariable"].get() if "topologyVariable" in widgets else "mesh"
-    mc_rows_str = widgets["multiCgraRowsLabelEntry"].get()
-    mc_rows = int(mc_rows_str)
-    mc_cols_str = widgets["multiCgraColumnsEntry"].get()
-    mc_cols = int(mc_cols_str)
-    mem_cap_str = widgets["totalSRAMSizeLabelEntry"].get()
-    mem_cap = int(mem_cap_str)
-    data_bw_str = widgets["dataBitwidthEntry"].get()
-    data_bw = int(data_bw_str)
-    vec_lanes_str = widgets["vectorLanesEntry"].get()
-    vec_lanes = int(vec_lanes_str)
-
-    # CGRA Defaults
-    cgra_rows_str = widgets["rowsEntry"].get()
-    cgra_rows = int(cgra_rows_str)
-    cgra_cols_str = widgets["columnsEntry"].get()
-    cgra_cols = int(cgra_cols_str)
-    
-    cfg_mem_str = widgets["configMemEntry"].get()
-    cfg_mem = int(cfg_mem_str)
-    sram_str = widgets["dataMemEntry"].get()
-    sram = int(sram_str)
-
-    data = {
-        "architecture": {
-            "name": "NeuraMultiCgra",
-            "version": "1.0"
-        },
-        "multi_cgra_defaults": {
-            "base_topology": topo,
-            "rows": mc_rows,
-            "columns": mc_cols,
-            "memory": {
-                "capacity": mem_cap,
-                "data bitwidth": data_bw,
-                "vector lanes": vec_lanes
-            }
-        },
-        "cgra_defaults": {
-            "rows": cgra_rows,
-            "columns": cgra_cols,
-            "configMemSize": cfg_mem,
-            "per bank sram": sram
-        },
-        "tile_defaults": {
-            "num_registers": 16,
-            "fu_types": FlowList(fuTypeList)
-        }
-    }
-
-    # Collects the links information.
-    link_overrides = []
-    for r in range(multiCgraParam.rows):
-        for c in range(multiCgraParam.cols):
-            target_cgra = multiCgraParam.getCgraParam(r, c)
-            # Checks all template links in the CGRA.
-            for link in target_cgra.templateLinks:
-                if link.disabled:
-                    if isinstance(link.srcTile, ParamTile) and isinstance(link.dstTile, ParamTile):
-                        link_overrides.append({
-                            "src_cgra_x": c,
-                            "src_cgra_y": r,
-                            "dst_cgra_x": c,
-                            "dst_cgra_y": r,
-                            "src_tile_x": link.srcTile.dimX,
-                            "src_tile_y": link.srcTile.dimY,
-                            "dst_tile_x": link.dstTile.dimX,
-                            "dst_tile_y": link.dstTile.dimY,
-                            "existence": False
-                        })
-
-    if link_overrides:
-        data["link_overrides"] = link_overrides
-
-    # Collects the tile information.
-    tile_overrides = []
-    for r in range(multiCgraParam.rows):
-        for c in range(multiCgraParam.cols):
-            target_cgra = multiCgraParam.getCgraParam(r, c)
-            for tile in target_cgra.tiles:
-                # Case 1: Tile is totally disabled.
-                if tile.disabled:
-                    tile_overrides.append({
-                        "cgra_x": c,
-                        "cgra_y": r,
-                        "tile_x": tile.dimX,
-                        "tile_y": tile.dimY,
-                        "existence": False
-                    })
-                # Case 2: Tile is enabled but has non-default functional units.
-                elif not tile.isDefaultFus():
-                    fuTypes = []
-                    for fu in fuTypeList:
-                        if tile.fuDict[fu] == 1:
-                            fuTypes.append(fu)
-                    tile_overrides.append({
-                        "cgra_x": c,
-                        "cgra_y": r,
-                        "tile_x": tile.dimX,
-                        "tile_y": tile.dimY,
-                        "fu_types": FlowList(fuTypes),
-                        "existence": True
-                    })
-
-    if tile_overrides:
-        data["tile_overrides"] = tile_overrides
-
-    with open(yamlPath, 'w') as file:
-        yaml.dump(data, file, sort_keys=False, default_flow_style=False)
-        
+    data = build_vector_cgra_arch_dict(
+        multiCgraParam,
+        topology=topo,
+        mem_capacity=int(widgets["totalSRAMSizeLabelEntry"].get()),
+        data_bitwidth=int(widgets["dataBitwidthEntry"].get()),
+        vector_lanes=int(widgets["vectorLanesEntry"].get()),
+        cgra_rows=int(widgets["rowsEntry"].get()),
+        cgra_cols=int(widgets["columnsEntry"].get()),
+        config_mem_size=int(widgets["configMemEntry"].get()),
+        per_bank_sram=int(widgets["dataMemEntry"].get()),
+        num_registers=16,
+    )
+    dump_yaml(data, yamlPath)
     logging.info(f"Successfully dumped architecture config to {yamlPath}")
-    
+
 
 def clickTest():
-    # Dumps the architecture to `build/arch.yaml`.
     dumpArchYaml('arch.yaml')
-    # need to provide the paths for lib.so and kernel.bc
-    os.system("mkdir test")
-    # os.system("cd test")
-    os.chdir("test")
-
     widgets["testShow"].configure(text="0%")
     widgets["testProgress"].set(0)
     master.update_idletasks()
 
-    pytest_cmd = pytest_cmd = "pytest ../../VectorCGRA/cgra/test \
-                                ../../VectorCGRA/multi_cgra/test/MeshMultiCgraTemplateRTL_test.py --tb=short -v"
-    
-    testProc = subprocess.Popen(
-        pytest_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        shell=True,
-        universal_newlines=True,
-        bufsize=1,
-        env={**os.environ, 'PYTHONUNBUFFERED': '1'}
-    )
-    
-    failed = 0
-    total = 0
-    last_progress = 0
-    
-    # Regex pattern to match pytest progress: [ 12%] or [12%] or [100%]
-    progress_pattern = re.compile(r'\[\s*(\d+)\s*%\]')
-    
+    def _on_progress(pct):
+        widgets["testProgress"].set(pct / 100.0)
+        widgets["testShow"].configure(text=f"{pct}%")
+        master.update_idletasks()
+
     try:
-        for line in iter(testProc.stdout.readline, ''):
-            if not line:
-                break
-                
-            outputLine = line.rstrip()
-            logging.info(outputLine)
-            
-            # Checks for progress percentage using regex.
-            match = progress_pattern.search(outputLine)
-            if match:
-                try:
-                    value = int(match.group(1))
-                    if value != last_progress:
-                        widgets["testProgress"].set(value / 100.0)
-                        widgets["testShow"].configure(text=f"{value}%")
-                        master.update_idletasks()
-                        last_progress = value
-                    total += 1
-                except (ValueError, AttributeError) as e:
-                    logging.warning(f"Failed to parse progress from line: {outputLine}, error: {e}")
-            
-            # Checks for test failures.
-            if ".py" in outputLine and ("FAILED" in outputLine or "ERROR" in outputLine or " F " in outputLine):
-                failed += 1
-                logging.warning(f"Test failure detected: {outputLine}")
-        
-        # Waits for process to complete.
-        testProc.wait()
-        
-        # Final status updates.
-        if testProc.returncode == 0:
+        result = run_rtl_tests(
+            REPO_ROOT,
+            os.path.abspath("test"),
+            on_line=logging.info,
+            on_progress=_on_progress,
+        )
+        if result.returncode == 0:
             widgets["testShow"].configure(text=" PASSED ")
         else:
-            widgets["testShow"].configure(text=f" FAILED ({failed} failures)" if failed > 0 else " FAILED")
-            
+            widgets["testShow"].configure(
+                text=f" FAILED ({result.failed_count} failures)" if result.failed_count > 0 else " FAILED"
+            )
     except Exception as e:
-        logging.error(f"Error reading pytest output: {e}")
+        logging.error(f"Error running pytest RTL tests: {e}")
         widgets["testShow"].configure(text=" ERROR ")
-    finally:
-        # Ensures the process is terminated.
-        if testProc.poll() is None:
-            testProc.terminate()
-            testProc.wait()
-
-    os.chdir("..")
 
 
 def dumpSelectedCgraParam(yaml_path = "build/arch_selected_cgra.yaml"):
@@ -1411,13 +1169,14 @@ def countMapTime():
     timeCost = 0.0
     while mappingProc is None or mappingProc.poll() is None:
         time.sleep(0.1)
-        widgets["mapTimeEntry"].delete(0, tkinter.END)
-        widgets["mapTimeEntry"].insert(0, round(timeCost, 1))
+        elapsed = round(timeCost, 1)
+        schedule_ui_call(master, set_entry_value, widgets["mapTimeEntry"], elapsed)
         timeCost += 0.1
 
 
 def drawSchedule(mlir_path, arch_yaml_path, kernel_dir, backtrack_config="customized"):
     global mappingProc
+
     def _track_proc(proc):
         global mappingProc
         mappingProc = proc
@@ -1435,122 +1194,47 @@ def drawSchedule(mlir_path, arch_yaml_path, kernel_dir, backtrack_config="custom
             process_callback=_track_proc,
         )
     except NeuraCompilerError as exc:
-        tkinter.messagebox.showerror(title="DFG mapping", message=str(exc))
+        schedule_ui_call(master, tkinter.messagebox.showerror, title="DFG mapping", message=str(exc))
         return
 
-    if not result.success or result.compiled_ii <= 0:
-        err_msg = result.error_message or "Mapping failed."
-        tkinter.messagebox.showerror(title="DFG mapping", message=err_msg)
-        return
+    def _apply_and_render():
+        if not result.success or result.compiled_ii <= 0:
+            err_msg = result.error_message or "Mapping failed."
+            tkinter.messagebox.showerror(title="DFG mapping", message=err_msg)
+            return
 
-    mappingII = result.compiled_ii
-    if result.dfg_node_count > 0:
-        selectedCgraParam.DFGNodeCount = result.dfg_node_count
-    if result.rec_mii > 0:
-        selectedCgraParam.recMII = result.rec_mii
-        widgets["recMIIEntry"].delete(0, tkinter.END)
-        widgets["recMIIEntry"].insert(0, selectedCgraParam.recMII)
-    if result.res_mii > 0:
-        selectedCgraParam.resMII = result.res_mii
-        widgets["resMIIEntry"].delete(0, tkinter.END)
-        widgets["resMIIEntry"].insert(0, selectedCgraParam.resMII)
+        mappingII = result.compiled_ii
+        if result.dfg_node_count > 0:
+            selectedCgraParam.DFGNodeCount = result.dfg_node_count
+        if result.rec_mii > 0:
+            selectedCgraParam.recMII = result.rec_mii
+            set_entry_value(widgets["recMIIEntry"], selectedCgraParam.recMII)
+        if result.res_mii > 0:
+            selectedCgraParam.resMII = result.res_mii
+            set_entry_value(widgets["resMIIEntry"], selectedCgraParam.resMII)
 
-    widgets["mapIIEntry"].delete(0, tkinter.END)
-    widgets["mapIIEntry"].insert(0, mappingII)
-    widgets["mapSpeedupEntry"].delete(0, tkinter.END)
-    widgets["mapSpeedupEntry"].insert(0, result.speedup)
+        set_entry_value(widgets["mapIIEntry"], mappingII)
+        set_entry_value(widgets["mapSpeedupEntry"], result.speedup)
 
-    if result.dfg_png_path:
-        _render_dfg_image(str(result.dfg_png_path))
+        if result.dfg_png_path:
+            _render_dfg_image(str(result.dfg_png_path))
 
-    # Clear stale schedule before applying the new Neura mapping result.
-    for tile in selectedCgraParam.tiles:
-        tile.mapping = {}
-    for link in selectedCgraParam.updatedLinks:
-        link.mapping = set()
-
-    schedule = result.schedule
-    for strTileID, cycle_map in schedule.get("tiles", {}).items():
-        tile = selectedCgraParam.getTileOfID(int(strTileID))
-        if tile is None:
-            continue
-        for strCycle, ops in cycle_map.items():
-            if ops:
-                tile.mapping[int(strCycle)] = ops[0]
-
-    for strSrcTileID, dst_map in schedule.get("links", {}).items():
-        srcTile = selectedCgraParam.getTileOfID(int(strSrcTileID))
-        if srcTile is None:
-            continue
-        for strDstTileID, cycles in dst_map.items():
-            dstTile = selectedCgraParam.getTileOfID(int(strDstTileID))
-            if dstTile is None:
-                continue
-            link = selectedCgraParam.getUpdatedLink(srcTile, dstTile)
-            if link is not None:
-                for cycle in cycles:
-                    link.mapping.add(int(cycle))
-
-    # Render schedule per cycle on mappingCanvas.
-    tileWidth = selectedCgraParam.tiles[0].width
-    tileHeight = selectedCgraParam.tiles[0].height
-    baseX = 0
-
-    canvas = widgets["mappingCanvas"]
-    canvas.delete("all")
-    GRID_WIDTH = (TILE_WIDTH + LINK_LENGTH) * selectedCgraParam.columns - LINK_LENGTH
-    GRID_HEIGHT = (TILE_HEIGHT + LINK_LENGTH) * selectedCgraParam.rows - LINK_LENGTH
-    cgraWidth = GRID_WIDTH + MEM_WIDTH + LINK_LENGTH + 20
-    canvas.configure(scrollregion=(0, 0, mappingII * cgraWidth, GRID_HEIGHT + 40 + BORDER))
-
-    for ii in range(mappingII):
-        spmLabel = customtkinter.CTkButton(canvas, text="Data\nSPM", state='disabled', text_color_disabled='white')
-        canvas.create_window(baseX + BORDER, BORDER, window=spmLabel, height=GRID_HEIGHT, width=MEM_WIDTH, anchor="nw")
-
-        mapped_tile_color = mapped_tile_color_list[ii % len(mapped_tile_color_list)]
-
-        for tile in selectedCgraParam.tiles:
-            if not tile.disabled:
-                if ii in tile.mapping:
-                    label = str(tile.mapping[ii])
-                    button = customtkinter.CTkButton(
-                        canvas,
-                        text=label,
-                        state='disabled',
-                        border_width=2,
-                        font=customtkinter.CTkFont(size=10, weight="bold"),
-                        text_color_disabled='black',
-                        fg_color=mapped_tile_color,
-                        border_color=mapped_tile_color,
-                    )
-                else:
-                    button = customtkinter.CTkButton(
-                        canvas,
-                        text="Tile " + str(tile.ID),
-                        state='disabled',
-                        text_color_disabled='white',
-                    )
-                posX, posY = tile.getPosXY(baseX + BORDER, BORDER)
-                canvas.create_window(posX, posY, window=button, height=tileHeight, width=tileWidth, anchor="nw")
-
-        for link in selectedCgraParam.updatedLinks:
-            if not link.disabled:
-                srcX, srcY = link.getSrcXY(baseX + BORDER, BORDER)
-                dstX, dstY = link.getDstXY(baseX + BORDER, BORDER)
-                if ii in link.mapping:
-                    canvas.create_line(srcX, srcY, dstX, dstY, arrow=tkinter.LAST, width=3, fill=mapped_tile_color)
-                else:
-                    canvas.create_line(srcX, srcY, dstX, dstY, arrow=tkinter.LAST, fill=CANVAS_LINE_COLOR)
-
-        cycleLabel = customtkinter.CTkLabel(
-            canvas,
-            text="Cycle " + str(ii) + " ",
-            font=customtkinter.CTkFont(size=FRAME_LABEL_FONT_SIZE, weight="bold"),
+        apply_schedule_to_cgra(selectedCgraParam, result.schedule)
+        render_schedule_on_canvas(
+            widgets["mappingCanvas"],
+            selectedCgraParam,
+            mappingII,
+            palette=theme_palette,
+            tile_width=TILE_WIDTH,
+            tile_height=TILE_HEIGHT,
+            link_length=LINK_LENGTH,
+            mem_width=MEM_WIDTH,
+            border=BORDER,
+            interval=INTERVAL,
+            frame_label_font_size=FRAME_LABEL_FONT_SIZE,
         )
-        canvas.create_window(baseX + (cgraWidth) / 2, GRID_HEIGHT + 30 + BORDER, window=cycleLabel, height=20, width=80)
 
-        baseX += GRID_WIDTH + MEM_WIDTH + LINK_LENGTH + 20
-        canvas.create_line(baseX - 5, INTERVAL, baseX - 5, GRID_HEIGHT, width=2, dash=(10, 2), fill="grey")
+    schedule_ui_call(master, _apply_and_render)
 
 
 def clickTerminateMapping():
@@ -2030,7 +1714,7 @@ def create_cgra_pannel(master, rows, columns):
                     selectedCgraParam.addTemplateLink(link0)
                     selectedCgraParam.addTemplateLink(link1)
 
-                if i < columns - 1:
+                if i < rows - 1:
                     # vertical
                     tile0 = selectedCgraParam.getTileOfDim(j, i)
                     tile1 = selectedCgraParam.getTileOfDim(j, i + 1)
@@ -2652,96 +2336,60 @@ def create_chat_panel(master):
 
 def constructDependencyFiles(cgraflow_basepath, standard_module_name, test_platform_name, verilog_srcfile_path,
                              mk_sdc_file_path, orfs_basePath):
-    # Finds the target RTL design and transforms the format.
-    files = os.listdir(cgraflow_basepath + "/build/verilog")
-    for f in files:
-        # Finds the generated verilog file.
-        if f == "design.v":
-            os.chdir(cgraflow_basepath + "/build/verilog")
-            # Manually copies design.v to design.sv to make sv2v work normally.
-            logging.info("Renaming the system verilog file generated by PyMTL3.")
-            subprocess.run(["cp design.v design.sv"], shell=True, encoding="utf-8")
-            # Uses sv2v to convert system verilog to verilg.
-            logging.info("Converting the system verilog file to verilog file.")
-            subprocess.run(["../../tools/sv2v/bin/sv2v --write=adjacent " + "design.sv"], shell=True, encoding="utf-8")
-            # Changes the top module name in design.v to standard_module_name.
-            logging.info("Standardizing the top module name in verilog file.")
-            contents = ""
-            with open("design.v", "r", encoding="utf-8") as lines:
-                for line in lines:
-                    if standard_module_name in line:
-                        line = "module " + standard_module_name + " ("
-                    contents += line
-            with open(standard_module_name + ".v", "w", encoding="utf-8") as newFile:
-                newFile.write(contents)
-            break
-
-    # Makes directories and copies CgraTemplateRTL.v, the pre-defined config.mk, and constraint.sdc to their respective directories.
     global constraintFilePath, configFilePath
-    os.chdir(orfs_basePath)
-    subprocess.run(["mkdir -p " + verilog_srcfile_path], shell=True, encoding="utf-8")
-    subprocess.run(
-        ["cp " + cgraflow_basepath + "/build/verilog/" + standard_module_name + ".v " + verilog_srcfile_path],
-        shell=True, encoding="utf-8")
-    subprocess.run(["mkdir -p " + mk_sdc_file_path], shell=True, encoding="utf-8")
-    subprocess.run(["cp " + constraintFilePath + " " + mk_sdc_file_path], shell=True, encoding="utf-8")
-    subprocess.run(["cp " + configFilePath + " " + mk_sdc_file_path], shell=True, encoding="utf-8")
-
-    # Updates process within the config.mk to the user selected one.
-    with open(mk_sdc_file_path + "config.mk", 'r') as file:
-        # Reads all lines within the file.
-        lines = file.readlines()
-        # Modifies the first line, replaces the PLATFORM with the user selected process technology.
-        lines[0] = "export PLATFORM         = " + test_platform_name + "\n"
-    with open(mk_sdc_file_path + "config.mk", 'w') as file:
-        # Writes the updated content back to config.mk.
-        file.writelines(lines)
+    return prepare_openroad_files(
+        cgraflow_basepath,
+        platform_name=test_platform_name,
+        constraint_file=constraintFilePath,
+        config_file=configFilePath,
+        module_name=standard_module_name,
+        orfs_flow_dir=orfs_basePath,
+    )
 
 
-def runOpenRoad(mk_sdc_file_path):
-    # Runs the test module from RTL to GDSII.
-    subprocess.run(["make DESIGN_CONFIG=./" + mk_sdc_file_path + "config.mk"], shell=True, encoding="utf-8")
+def runOpenRoad(mk_sdc_file_path, orfs_basePath=None):
+    flow_dir = orfs_basePath or os.path.join(REPO_ROOT, "tools", "OpenROAD-flow-scripts", "flow")
+    cfg_path = os.path.join(flow_dir, mk_sdc_file_path, "config.mk")
+    run_openroad_flow(flow_dir, cfg_path)
 
 
 def clickRTL2Layout():
     global constraintFilePath, configFilePath
     standard_module_name = "CgraTemplateRTL"
-    cgraflow_basepath = os.path.dirname(os.path.abspath(__file__))
+    cgraflow_basepath = REPO_ROOT
     test_platform_name = processOptions.get()
     logging.info(f"Test platform is {test_platform_name}")
-    orfs_basePath = cgraflow_basepath + "/tools/OpenROAD-flow-scripts/flow/"
-    layout_path = orfs_basePath + f"reports/{test_platform_name}/{standard_module_name}/base/" + "final_all.webp"
-    odb_path = orfs_basePath + "results/" + test_platform_name + "/" + standard_module_name + "/base/6_final.odb"
-    cmd_path = orfs_basePath + "cmd.tcl"
-    verilog_srcfile_path = "designs/src/" + standard_module_name + "/"
-    mk_sdc_file_path = "designs/" + test_platform_name + "/" + standard_module_name + "/"
+    orfs_basePath = os.path.join(cgraflow_basepath, "tools", "OpenROAD-flow-scripts", "flow")
+    layout_path = os.path.join(
+        orfs_basePath, "reports", test_platform_name, standard_module_name, "base", "final_all.webp"
+    )
+    verilog_srcfile_path = f"designs/src/{standard_module_name}/"
+    mk_sdc_file_path = f"designs/{test_platform_name}/{standard_module_name}/"
 
-    if constraintFilePath == "" or configFilePath == "":
-        tkinter.messagebox.showerror(title="Missing files for RTL->Layout",
-                                     message="constraint.sdc and config.mk need to be selected first.")
+    if not constraintFilePath or not configFilePath:
+        tkinter.messagebox.showerror(
+            title="Missing files for RTL->Layout",
+            message="constraint.sdc and config.mk need to be selected first.",
+        )
         return
 
-    # Checks if layout.png of target design already exists.
-    # If yes, directly shows.
     if os.path.exists(layout_path):
         display_layout_image(layout_path)
-    # If not, runs the design from RTL to GDSII and saves layout.png, finally shows.
     else:
-        # Generates all dependency files for openroad.
-        constructDependencyFiles(cgraflow_basepath, standard_module_name, test_platform_name,
-                                 verilog_srcfile_path, mk_sdc_file_path, orfs_basePath)
-        # Runs openroad.
-        runOpenRoad(mk_sdc_file_path)
-        # Shows the layout image on CGRA-Flow GUI.
-        display_layout_image(layout_path)
+        cfg_path = constructDependencyFiles(
+            cgraflow_basepath, standard_module_name, test_platform_name,
+            verilog_srcfile_path, mk_sdc_file_path, orfs_basePath,
+        )
+        run_openroad_flow(orfs_basePath, cfg_path)
+        if os.path.exists(layout_path):
+            display_layout_image(layout_path)
 
 
 def clickSelectConstraintFile(event):
     global constraintFilePath
     constraintFilePath = fd.askopenfilename(title="Chooses constraint.sdc for synthesis.", initialdir="../docker",
                                             filetypes=(("SDC file", "*.sdc"),))
-    widgets["constraintPathEntry"].delete(0, tkinter.END)
-    widgets["constraintPathEntry"].insert(0, constraintFilePath)
+    set_entry_value(widgets["constraintPathEntry"], constraintFilePath)
     logging.info(constraintFilePath)
 
 
@@ -2749,16 +2397,17 @@ def clickSelectConfigFile(event):
     global configFilePath
     configFilePath = fd.askopenfilename(title="Chooses config.mk for OpenRoad.", initialdir="../docker",
                                         filetypes=(("MK file", "*.mk"),))
-    widgets["configPathEntry"].delete(0, tkinter.END)
-    widgets["configPathEntry"].insert(0, configFilePath)
+    set_entry_value(widgets["configPathEntry"], configFilePath)
     logging.info(configFilePath)
 
 
 def display_layout_image(image_path):
-    layoutImage = customtkinter.CTkImage(light_image=Image.open(image_path),
-                                         dark_image=Image.open(image_path),
-                                         size=(320, 320))
-    layoutLabel.configure(image=layoutImage)
+    img = Image.open(image_path)
+    layoutImage = customtkinter.CTkImage(light_image=img, dark_image=img, size=(320, 320))
+    images["layoutImage"] = layoutImage
+    target_label = widgets.get("layoutLabel", globals().get("layoutLabel"))
+    if target_label is not None:
+        target_label.configure(image=layoutImage)
 
 
 def create_mapping_pannel(master):
@@ -2969,8 +2618,8 @@ def show_all_ui(master: customtkinter.CTk, window: customtkinter.CTkToplevel):
     layoutPannel.grid(row=1, column=5, padx=(5, 0), pady=(5, 0), sticky="nsew")
     chatPanel.grid(row=0, column=6, rowspan=2, padx=(5, 0), pady=(0, 0), sticky="nsew")
     # Once kernel is drawn stop the check loop after 100ms.
-    if (kernelPannel.winfo_ismapped()):
-        master.after(100, window.destroy())
+    if kernelPannel.winfo_ismapped():
+        master.after(100, window.destroy)
     # Keeps checking if UI components are drawn in every 2 seconds.
     else:
         master.after(2000,
@@ -2978,13 +2627,6 @@ def show_all_ui(master: customtkinter.CTk, window: customtkinter.CTkToplevel):
                                             cgraPannel, paramPannel, dataPannel, layoutPannel, chatPanel, window))
 
 
-# paramPadPosX = GRID_WIDTH + MEM_WIDTH + LINK_LENGTH + INTERVAL * 3
-# paramPadWidth = 270
-# scriptPadPosX = paramPadPosX + paramPadWidth + INTERVAL
-# scriptPadWidth = 300
-# layoutPadPosX = scriptPadPosX + scriptPadWidth + INTERVAL
-# layoutPadWidth = 300
-# layoutPadHeight = GRID_HEIGHT
 TILE_HEIGHT = 70
 TILE_WIDTH = 70
 LINK_LENGTH = 40
@@ -3011,8 +2653,8 @@ progress = customtkinter.CTkProgressBar(overlay)
 progress.place(relx=0.5, rely=0.5, anchor="center")
 progress.start()
 
-# Adds other UI components in a separate thread.
-threading.Thread(target=show_all_ui(master, overlay), daemon=True).start()
+# Build UI components on the Tkinter main event loop after the loading overlay is visible.
+master.after(50, lambda: show_all_ui(master, overlay))
 
 # # kernel
 # create_kernel_pannel(master)

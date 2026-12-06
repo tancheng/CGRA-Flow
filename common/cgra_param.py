@@ -2,11 +2,10 @@ from common.constants import *
 from common.cgra_param_tile import ParamTile
 from common.cgra_param_spm import ParamSPM
 from common.cgra_param_link import ParamLink
-import customtkinter
 
 
 class CGRAParam:
-    def __init__(s, rows, columns, configMemSize=CONFIG_MEM_SIZE, dataMemSize=DATA_MEM_SIZE, masterWidgets = {}):
+    def __init__(s, rows, columns, configMemSize=CONFIG_MEM_SIZE, dataMemSize=DATA_MEM_SIZE, masterWidgets=None):
         s.rows = rows
         s.columns = columns
         s.configMemSize = configMemSize
@@ -24,13 +23,15 @@ class CGRAParam:
         s.DFGNodeCount = -1
         s.resMII = -1
         s.recMII = -1
-        s.widgets = masterWidgets
-        # These will be injected later.
+        s.widgets = masterWidgets if masterWidgets is not None else {}
+        # UI callbacks injected when attached to a GUI window.
         s.switchDataSPMOutLinks = None
         s.updateFunCheckoutButtons = None
         s.updateFunCheckVars = None
         s.updateXbarCheckbuttons = None
         s.updateXbarCheckVars = None
+        s.getFunCheckVars = None
+        s.getXbarCheckVars = None
 
     
     def set_cgra_param_callbacks(s,
@@ -98,13 +99,19 @@ class CGRAParam:
 
     def updateFuXbarPannel(s):
         targetTile = s.getTileOfID(s.targetTileID)
-        for fuType in fuTypeList:
-            if fuType in s.getFunCheckVars():
-                s.updateFunCheckVars(fuType, targetTile.fuDict[fuType])
+        if targetTile is None:
+            return
+        if s.getFunCheckVars and s.updateFunCheckVars:
+            fun_vars = s.getFunCheckVars()
+            for fuType in fuTypeList:
+                if fuType in fun_vars:
+                    s.updateFunCheckVars(fuType, targetTile.fuDict[fuType])
 
-        for xbarType in xbarTypeList:
-            if xbarType in s.getXbarCheckVars():
-                s.updateXbarCheckVars(xbarType, targetTile.xbarDict[xbarType])
+        if s.getXbarCheckVars and s.updateXbarCheckVars:
+            xbar_vars = s.getXbarCheckVars()
+            for xbarType in xbarTypeList:
+                if xbarType in xbar_vars:
+                    s.updateXbarCheckVars(xbarType, targetTile.xbarDict[xbarType])
 
     def initDataSPM(s, dataSPM):
         s.dataSPM = dataSPM
@@ -122,24 +129,24 @@ class CGRAParam:
         s.tiles.append(tile)
 
     def initTemplateLinks(s, links):
-        numOfLinks = s.rows * s.columns * 2 + (s.rows - 1) * s.columns * 2 + (s.rows - 1) * (s.columns - 1) * 2 * 2
-
         for link in links:
             s.templateLinks.append(link)
 
     def resetTiles(s):
-
         for tile in s.tiles:
             tile.reset()
 
-            # TODO: updates this variable internally and trigger UI updates back to UI python file
             for fuType in fuTypeList:
-                s.updateFunCheckVars(fuType, tile.fuDict[fuType])
-                s.updateFunCheckoutButtons(fuType, "normal")
+                if s.updateFunCheckVars:
+                    s.updateFunCheckVars(fuType, tile.fuDict[fuType])
+                if s.updateFunCheckoutButtons:
+                    s.updateFunCheckoutButtons(fuType, "normal")
 
             for xbarType in xbarTypeList:
-                s.updateXbarCheckVars(xbarType, tile.xbarDict[xbarType])
-                s.updateXbarCheckbuttons(xbarType, "normal")
+                if s.updateXbarCheckVars:
+                    s.updateXbarCheckVars(xbarType, tile.xbarDict[xbarType])
+                if s.updateXbarCheckbuttons:
+                    s.updateXbarCheckbuttons(xbarType, "normal")
 
     def enableAllTemplateLinks(s):
         for link in s.templateLinks:
@@ -154,9 +161,11 @@ class CGRAParam:
 
         s.updatedLinks = s.templateLinks[:]
 
-        for portType in range(PORT_DIRECTION_COUNTS):
-            if portType in s.getTileOfID(s.targetTileID).neverUsedOutPorts:
-                s.updateXbarCheckbuttons(s.xbarPort2Type[portType], "disabled")
+        targetTile = s.getTileOfID(s.targetTileID)
+        if targetTile is not None and s.updateXbarCheckbuttons:
+            for portType in range(PORT_DIRECTION_COUNTS):
+                if portType in targetTile.neverUsedOutPorts:
+                    s.updateXbarCheckbuttons(xbarPort2Type[portType], "disabled")
 
     def addTemplateLink(s, link):
         s.templateLinks.append(link)
@@ -267,10 +276,15 @@ class CGRAParam:
                     link.srcTile.xbarDict[xbarPort2Type[link.srcPort]] = 0
 
     def updateSpmOutlinks(s):
+        if "spmOutlinksSwitches" not in s.widgets or "spmConfigPannel" not in s.widgets or s.dataSPM is None:
+            return
+        import customtkinter
+
         spmOutlinksSwitches = s.widgets['spmOutlinksSwitches']
         spmConfigPannel = s.widgets["spmConfigPannel"]
         for switch in spmOutlinksSwitches:
             switch.destroy()
+        spmOutlinksSwitches.clear()
         for port in s.dataSPM.outLinks:
             switch = customtkinter.CTkSwitch(spmConfigPannel, text=f"link {port}", command=s.switchDataSPMOutLinks)
             if not s.dataSPM.outLinks[port].disabled:

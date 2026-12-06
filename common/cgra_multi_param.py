@@ -1,11 +1,16 @@
-from common.cgra_param import CGRAParam 
+from common.cgra_param import CGRAParam
 from common.constants import *
 
+
 class MultiCGRAParam:
-    def __init__(self, rows, cols, globalWidgets):
+    def __init__(self, rows, cols, globalWidgets=None):
         self.rows = rows
         self.cols = cols
-        self.cgras = [[CGRAParam(ROWS, COLS, CONFIG_MEM_SIZE, DATA_MEM_SIZE, globalWidgets) for c in range(cols)] for r in range(rows)]
+        widgets_ref = globalWidgets if globalWidgets is not None else {}
+        self.cgras = [
+            [CGRAParam(ROWS, COLS, CONFIG_MEM_SIZE, DATA_MEM_SIZE, widgets_ref) for _ in range(cols)]
+            for _ in range(rows)
+        ]
         self.selectedCgraParam = None
         self.selected_row = 0
         self.selected_col = 0
@@ -20,9 +25,9 @@ class MultiCGRAParam:
 
     def getSelectedCgra(self):
         return self.selectedCgraParam
-    
+
     def getSelectedCgraId(self):
-        return self.selected_row * self.rows + self.selected_col
+        return self.selected_row * self.cols + self.selected_col
 
     def getCgraParam(self, row, col):
         if 0 <= row < self.rows and 0 <= col < self.cols:

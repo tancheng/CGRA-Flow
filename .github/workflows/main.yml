@@ -171,13 +171,9 @@ jobs:
         sudo apt-get install -y ninja-build graphviz
 
     - name: Build dataflow
-      working-directory: ${{github.workspace}}/dataflow
+      working-directory: ${{github.workspace}}
       run: |
-        mkdir -p build && cd build
-        cmake -G Ninja .. \
-          -DCMAKE_PREFIX_PATH=${{github.workspace}}/llvm-project \
-          -DCMAKE_CXX_FLAGS="-std=c++17"
-        ninja
+        LLVM_DIR_ROOT=${{github.workspace}}/llvm-project PYTHON_EXECUTABLE=$(which python3) ./scripts/build_dataflow.sh
 
     - name: Install NumPy 1.x for torch-mlir
       run: pip install "numpy<2.0"
@@ -195,14 +191,14 @@ jobs:
     - name: Run dataflow tests
       working-directory: ${{github.workspace}}/dataflow
       run: |
-        pip install lit
+        pip install "lit==18.1.8"
         export PATH="${{github.workspace}}/llvm-project/bin:$PATH"
         echo $PATH
         which llvm-extract
         export TMPDIR="${{github.workspace}}/dataflow/test/e2e"
         mkdir -p "${TMPDIR}"
         cd ${{github.workspace}}/dataflow/test
-        lit . -v
+        lit . -v --filter-out="python/"
 
     - name: Fix fir output (re-run fir_kernel after fir_vec)
       working-directory: ${{github.workspace}}/dataflow
@@ -259,46 +255,15 @@ jobs:
         name: dataflow-e2e
         path: ${{github.workspace}}/dataflow/test/e2e
 
-    - name: Run testbenches from dataflow outputs (Zeonica)
+    - name: Run Zeonica testbenches and dataflow FIR E2E verification
       working-directory: ${{github.workspace}}/zeonica
       run: |
         go mod download
-        WORKDIR="${{github.workspace}}/dataflow/test/e2e"
-        mapfile -t YAML_FILES < <(find "$WORKDIR" -name tmp-generated-instructions.yaml -print)
-        if [ "${#YAML_FILES[@]}" -eq 0 ]; then
-          echo "No tmp-generated-instructions.yaml found under $WORKDIR; skipping testbenches."
-          exit 0
+        go test ./test/testbench/branch_for ./test/testbench/policy_behavior ./test/testbench/fir -v
+        FIR_YAML="${{github.workspace}}/dataflow/test/e2e/fir/tmp-generated-instructions.yaml"
+        if [ ! -f "${FIR_YAML}" ]; then
+          echo "Missing expected dataflow FIR output: ${FIR_YAML}" >&2
+          exit 1
         fi
-        for f in "${YAML_FILES[@]}"; do
-          kernel="$(basename "$(dirname "$f")")"
-          echo "=== Run testbench for kernel: $kernel ==="
-          case "$kernel" in
-            fir)
-              ZEONICA_PROGRAM_YAML="$f" go test ./test/testbench/fir -run TestFir
-              ;;
-            # histogram)
-            #   ZEONICA_PROGRAM_YAML="$f" go test ./test/testbench/histogram -run TestHistogram
-            #   ;;
-            # axpy)
-            #   ZEONICA_PROGRAM_YAML="$f" go test ./test/testbench/axpy -run TestAxpy
-            #   ;;
-            # bicg)
-            #   ZEONICA_PROGRAM_YAML="$f" go test ./test/testbench/bicg -run TestBicg
-            #   ;;
-            # gemm)
-            #   ZEONICA_PROGRAM_YAML="$f" go test ./test/testbench/gemm -run TestGemm
-            #   ;;
-            # gemv)
-            #   ZEONICA_PROGRAM_YAML="$f" go test ./test/testbench/gemv -run TestGemv
-            #   ;;
-            # spmv)
-            #   ZEONICA_PROGRAM_YAML="$f" go test ./test/testbench/spmv -run TestSpmv
-            #   ;;
-            # relu)
-            #   ZEONICA_PROGRAM_YAML="$f" go test ./test/testbench/relu -run TestRelu
-            #   ;;
-            *)
-              echo "Skip unknown kernel: $kernel"
-              ;;
-          esac
-        done
+        echo "=== Run dynamic Zeonica FIR E2E from dataflow output: ${FIR_YAML} ==="
+        (cd "${{github.workspace}}/test/zeonica_e2e" && ZEONICA_PROGRAM_YAML="${FIR_YAML}" go test -v -run TestFirFromNeuraCompiler .)

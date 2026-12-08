@@ -19,7 +19,7 @@ User Interface Snapshot/Demo
 --------------------------------------------------------------------------
 ![20241028](https://github.com/tancheng/CGRA-Flow/blob/master/doc/neura-flow.gif)
 
-A demo at repl.it (https://repl.it/@ChengTan/cgra-flow) shows some features of CGRA-Flow (the verilog generation and evaluation are not available due to *repl.it*'s limited support of python environment). To explore all the features, please setup CGRA-Flow locally or leverage the docker image.
+An online demo of the web UI is available at https://cgra-flow-ui-nine.vercel.app (click "Try as Guest", no sign-up needed). It supports architecture design, mapping, and DFG/instruction visualization; verification, synthesis, and layout require a local Docker runner. The web UI source is at [tancheng/cgra-flow-ui](https://github.com/tancheng/cgra-flow-ui). To explore all the features, please setup CGRA-Flow locally or leverage the docker image.
 
 
 Docker

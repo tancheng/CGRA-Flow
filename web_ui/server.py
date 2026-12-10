@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 from ai_assistant import AI_PROVIDERS, aiChatConfig, call_ai_api, extract_cgra_config
 from web_ui.jobs import JobManager
+from web_ui.portal_backend import PortalBackend
 from web_ui.state import WorkspaceState
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -92,6 +93,7 @@ class CGRAFlowApp:
         self.repo_root = Path(repo_root).resolve()
         self.state = WorkspaceState(self.repo_root)
         self.jobs = JobManager(self.state)
+        self.portal = PortalBackend(self.repo_root)
         self.chat_history: list[dict[str, Any]] = []
 
 
@@ -213,6 +215,29 @@ def make_handler(app: CGRAFlowApp, static_dir: Path = STATIC_DIR) -> type[BaseHT
                     self._send_json({"providers": providers, "history": app.chat_history})
                     return
 
+                if path.startswith("/api/storage/"):
+                    rest = path[len("/api/storage/") :]
+                    parts = rest.split("/", 1)
+                    if len(parts) != 2:
+                        self._send_json({"error": "Invalid storage path"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    target = app.portal.resolve_storage_file(parts[0], parts[1])
+                    if target is None:
+                        self._send_json({"error": "Storage object not found"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    mime, _ = mimetypes.guess_type(str(target))
+                    if target.suffix == ".json":
+                        mime = "application/json; charset=utf-8"
+                    elif target.suffix == ".v":
+                        mime = "text/plain; charset=utf-8"
+                    data = target.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", mime or "application/octet-stream")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
                 self._serve_static(path)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -224,6 +249,9 @@ def make_handler(app: CGRAFlowApp, static_dir: Path = STATIC_DIR) -> type[BaseHT
             try:
                 body = self._read_json()
 
+                if path == "/api/db/query":
+                    self._send_json({"data": app.portal.query(body)})
+                    return
                 if path == "/api/multi-cgra":
                     self._send_json(app.state.update_multi_cgra(body))
                     return

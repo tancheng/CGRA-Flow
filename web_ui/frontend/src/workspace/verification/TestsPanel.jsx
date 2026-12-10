@@ -35,13 +35,14 @@ StatusIcon.propTypes = {
   status: PropTypes.string.isRequired,
 };
 
-function TestsPanel({ projectId, demoMode = false }) {
+function TestsPanel({ projectId, demoMode = false, autoTriggerKey = 0 }) {
   const [status, setStatus] = useState('idle');
   const [cases, setCases] = useState([]);
   const [total, setTotal] = useState(0);
   const [completed, setCompleted] = useState(0);
   const [errorMessage, setErrorMessage] = useState(null);
   const unsubscribeRef = useRef(null);
+  const lastAutoTriggerRef = useRef(0);
 
   // Clean up subscription on unmount
   useEffect(() => {
@@ -51,7 +52,7 @@ function TestsPanel({ projectId, demoMode = false }) {
   }, []);
 
   const handleRunTests = useCallback(async () => {
-    if (demoMode || !projectId) return;
+    if (!projectId) return;
 
     // Cancel any previous subscription
     unsubscribeRef.current?.();
@@ -95,7 +96,18 @@ function TestsPanel({ projectId, demoMode = false }) {
     });
 
     unsubscribeRef.current = unsubscribe;
-  }, [projectId, demoMode]);
+  }, [projectId]);
+
+  useEffect(() => {
+    if (autoTriggerKey > 0 && autoTriggerKey !== lastAutoTriggerRef.current && projectId) {
+      lastAutoTriggerRef.current = autoTriggerKey;
+      const timer = setTimeout(() => {
+        handleRunTests();
+      }, 0);
+      return () => clearTimeout(timer);
+    }
+    return undefined;
+  }, [autoTriggerKey, projectId, handleRunTests]);
 
   const isRunning = status === 'pending' || status === 'running';
   const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
@@ -106,7 +118,7 @@ function TestsPanel({ projectId, demoMode = false }) {
     <Box>
       {/* Run Tests button */}
       <Tooltip
-        title={demoMode ? 'Verilator verification tests are only available with a local Docker runner' : ''}
+        title={demoMode ? 'Runs pure-Python PyMTL3 RTL component simulation tests on the cloud runner' : ''}
         disableHoverListener={!demoMode}
       >
         <span style={{ display: 'inline-block' }}>
@@ -115,7 +127,7 @@ function TestsPanel({ projectId, demoMode = false }) {
             size="small"
             startIcon={isRunning ? <CircularProgress size={14} color="inherit" /> : <PlayArrowIcon />}
             onClick={handleRunTests}
-            disabled={demoMode || isRunning || !projectId}
+            disabled={isRunning || !projectId}
             sx={{ mb: 1 }}
           >
             {isRunning ? 'Running…' : 'Run Tests'}
@@ -207,6 +219,7 @@ function TestsPanel({ projectId, demoMode = false }) {
 TestsPanel.propTypes = {
   projectId: PropTypes.string,
   demoMode: PropTypes.bool,
+  autoTriggerKey: PropTypes.number,
 };
 
 export default TestsPanel;

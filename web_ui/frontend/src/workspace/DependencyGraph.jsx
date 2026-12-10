@@ -39,6 +39,7 @@ export default function DependencyGraph({
   height = 500
 }) {
   const svgRef = useRef(null);
+  const zoomRef = useRef(null);
   const graphId = 'dependency-graph';
   const [maximized, setMaximized] = useState(() => {
     const params = new URLSearchParams(window.location.search);
@@ -159,13 +160,14 @@ export default function DependencyGraph({
 
     const g = svg.append('g');
 
-    // Setup zoom
+    // Setup zoom (high max zoom for large kernels like GEMM)
     const zoom = d3
       .zoom()
-      .scaleExtent([0.3, 3])
+      .scaleExtent([0.15, 16])
       .on('zoom', (event) => {
         g.attr('transform', event.transform);
       });
+    zoomRef.current = zoom;
     svg.call(zoom);
 
     // Define arrow markers for each edge type (must be before edges)
@@ -470,15 +472,20 @@ export default function DependencyGraph({
       const edgePath = d3.select(this);
       const src = edgePath.attr('data-source');
       const tgt = edgePath.attr('data-target');
-      const isRegister = edgePath.attr('data-edge-type') === 'register';
-      const defaultColor = isRegister ? FLOW_COLORS.BLUE : FLOW_COLORS.RED;
+      const edgeType = edgePath.attr('data-edge-type');
+      const defaultColor =
+        edgeType === 'loop-carried'
+          ? '#f59e0b'
+          : edgeType === 'register'
+            ? FLOW_COLORS.BLUE
+            : FLOW_COLORS.RED;
       const isTouchingActive = activeNodeIds.has(src) || activeNodeIds.has(tgt);
 
       if (!hasAnyHighlight || isTouchingActive) {
         edgePath
           .attr('stroke', defaultColor)
-          .attr('stroke-width', isTouchingActive ? 2.2 : 1.5)
-          .style('opacity', isTouchingActive ? 0.95 : 0.4);
+          .attr('stroke-width', isTouchingActive ? 2.2 : edgeType === 'loop-carried' ? 2 : 1.5)
+          .style('opacity', isTouchingActive ? 0.95 : edgeType === 'loop-carried' ? 0.65 : 0.4);
       } else {
         edgePath
           .attr('stroke', INACTIVE_STROKE)
@@ -501,6 +508,16 @@ export default function DependencyGraph({
   }, [maximized]);
 
   const toggleMaximize = () => setMaximized((prev) => !prev);
+
+  const handleZoomBy = (factor) => {
+    if (!svgRef.current || !zoomRef.current) return;
+    d3.select(svgRef.current).transition().duration(180).call(zoomRef.current.scaleBy, factor);
+  };
+
+  const handleZoomReset = () => {
+    if (!svgRef.current || !zoomRef.current) return;
+    d3.select(svgRef.current).transition().duration(180).call(zoomRef.current.transform, d3.zoomIdentity);
+  };
 
   if (!instructionData?.array_config || nodes.length === 0) {
     return (
@@ -538,56 +555,95 @@ export default function DependencyGraph({
         flexDirection: 'column'
       };
 
+  const toolbarBtnStyle = {
+    padding: '4px 8px',
+    background: '#1f2937',
+    color: '#e5e7eb',
+    border: '1px solid #334155',
+    borderRadius: 6,
+    cursor: 'pointer',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    height: 30,
+    minWidth: 30,
+    fontSize: 12,
+    fontFamily: '"Fira Code", monospace'
+  };
+
   return (
     <div style={containerStyle}>
-      <button
-        type="button"
-        onClick={toggleMaximize}
-        aria-label={maximized ? 'Restore graph view' : 'Maximize graph view'}
+      <div
         style={{
           position: 'absolute',
           top: 8,
           right: 8,
           zIndex: 10001,
-          padding: '6px',
-          background: '#1f2937',
-          color: '#e5e7eb',
-          border: '1px solid #334155',
-          borderRadius: 6,
-          cursor: 'pointer',
           display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          width: 36,
-          height: 32
+          gap: 4
         }}
       >
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
+        <button
+          type="button"
+          onClick={() => handleZoomBy(1.5)}
+          aria-label="Zoom in"
+          title="Zoom in"
+          style={toolbarBtnStyle}
         >
-          {maximized ? (
-            <>
-              <polyline points="9 14 4 14 4 9" />
-              <polyline points="15 10 20 10 20 15" />
-              <line x1="20" y1="4" x2="14" y2="10" />
-              <line x1="4" y1="20" x2="10" y2="14" />
-            </>
-          ) : (
-            <>
-              <rect x="5" y="5" width="14" height="14" rx="2" />
-              <polyline points="9 5 9 9 5 9" />
-              <polyline points="15 19 15 15 19 15" />
-            </>
-          )}
-        </svg>
-      </button>
+          +
+        </button>
+        <button
+          type="button"
+          onClick={() => handleZoomBy(1 / 1.5)}
+          aria-label="Zoom out"
+          title="Zoom out"
+          style={toolbarBtnStyle}
+        >
+          -
+        </button>
+        <button
+          type="button"
+          onClick={handleZoomReset}
+          aria-label="Reset zoom"
+          title="Reset zoom"
+          style={toolbarBtnStyle}
+        >
+          1:1
+        </button>
+        <button
+          type="button"
+          onClick={toggleMaximize}
+          aria-label={maximized ? 'Restore graph view' : 'Maximize graph view'}
+          title={maximized ? 'Restore' : 'Maximize'}
+          style={{ ...toolbarBtnStyle, width: 34, padding: '4px' }}
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            {maximized ? (
+              <>
+                <polyline points="9 14 4 14 4 9" />
+                <polyline points="15 10 20 10 20 15" />
+                <line x1="20" y1="4" x2="14" y2="10" />
+                <line x1="4" y1="20" x2="10" y2="14" />
+              </>
+            ) : (
+              <>
+                <rect x="5" y="5" width="14" height="14" rx="2" />
+                <polyline points="9 5 9 9 5 9" />
+                <polyline points="15 19 15 15 19 15" />
+              </>
+            )}
+          </svg>
+        </button>
+      </div>
 
       {/* Legend */}
       <div
@@ -620,6 +676,17 @@ export default function DependencyGraph({
             }}
           />
           Directional
+        </span>
+        <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <span
+            style={{
+              width: 20,
+              height: 0,
+              display: 'inline-block',
+              borderTop: '2px dashed #f59e0b'
+            }}
+          />
+          Loop-carried
         </span>
       </div>
 

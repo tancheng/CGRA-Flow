@@ -1,5 +1,7 @@
-import { Box, Button, FormControl, MenuItem, Select, Tooltip, Typography } from '@mui/material';
+import { useRef } from 'react';
+import { Box, Button, Chip, FormControl, IconButton, MenuItem, Select, Tooltip, Typography } from '@mui/material';
 import PlayArrowIcon from '@mui/icons-material/PlayArrow';
+import UploadFileIcon from '@mui/icons-material/UploadFile';
 import PropTypes from 'prop-types';
 import MainCanvas from './MainCanvas';
 import SidePanel from './SidePanel';
@@ -16,15 +18,29 @@ function DesignTab({
   selectedBenchmarkNames = [],
   availableBenchmarkNames = [],
   currentBenchmark = '',
-  onSelectBenchmark
+  onSelectBenchmark,
+  customKernel = null,
+  onUploadCustomKernel,
+  onClearCustomKernel
 }) {
-  const canCompile = !disabled && selectedBenchmarkNames.length > 0 && Boolean(onCompileAndMap);
-  const benchmarkSummary =
-    selectedBenchmarkNames.length > 0 ? selectedBenchmarkNames.join(', ') : 'None selected';
+  const fileInputRef = useRef(null);
   const dropdownValue =
     currentBenchmark && availableBenchmarkNames.includes(currentBenchmark)
       ? currentBenchmark
-      : selectedBenchmarkNames[0] || availableBenchmarkNames[0] || '';
+      : selectedBenchmarkNames[0] || availableBenchmarkNames[0] || 'fir';
+  const canCompile = !disabled && Boolean(customKernel || selectedBenchmarkNames.length > 0 || dropdownValue) && Boolean(onCompileAndMap);
+  const benchmarkSummary =
+    customKernel
+      ? customKernel.filename
+      : selectedBenchmarkNames.length > 0 ? selectedBenchmarkNames.join(', ') : dropdownValue;
+
+  const handleFileChange = (e) => {
+    const file = e.target.files?.[0];
+    if (file && onUploadCustomKernel) {
+      onUploadCustomKernel(file);
+    }
+    e.target.value = '';
+  };
 
   return (
     <Box
@@ -84,11 +100,19 @@ function DesignTab({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-              gap: 1.5
+              gap: 1
             }}
           >
-            {availableBenchmarkNames.length > 0 && onSelectBenchmark ? (
-              <FormControl size="small" sx={{ minWidth: 110, flex: 1 }} disabled={disabled}>
+            {customKernel ? (
+              <Chip
+                size="small"
+                color="secondary"
+                label={`Custom: ${customKernel.filename}`}
+                onDelete={disabled ? undefined : onClearCustomKernel}
+                sx={{ maxWidth: 165 }}
+              />
+            ) : availableBenchmarkNames.length > 0 && onSelectBenchmark ? (
+              <FormControl size="small" sx={{ minWidth: 96, flex: 1 }} disabled={disabled}>
                 <Select
                   value={dropdownValue}
                   onChange={(e) => onSelectBenchmark(e.target.value)}
@@ -121,10 +145,33 @@ function DesignTab({
                 </Typography>
               </Box>
             )}
+            {onUploadCustomKernel && (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".c,.cpp,.cc,.cxx,.mlir"
+                  style={{ display: 'none' }}
+                  onChange={handleFileChange}
+                />
+                <Tooltip title="Upload custom .c / .cpp / .mlir kernel (function name must contain 'kernel' for C/C++)">
+                  <span>
+                    <IconButton
+                      size="small"
+                      disabled={disabled}
+                      onClick={() => fileInputRef.current?.click()}
+                      aria-label="Upload custom kernel"
+                    >
+                      <UploadFileIcon fontSize="small" />
+                    </IconButton>
+                  </span>
+                </Tooltip>
+              </>
+            )}
             <Tooltip
               title={
-                selectedBenchmarkNames.length === 0
-                  ? 'Select at least one benchmark first'
+                !customKernel && selectedBenchmarkNames.length === 0
+                  ? 'Select a benchmark or upload a custom kernel first'
                   : 'Save architecture, compile & map, and jump to 2. Mapping'
               }
             >
@@ -160,7 +207,14 @@ DesignTab.propTypes = {
   selectedBenchmarkNames: PropTypes.arrayOf(PropTypes.string),
   availableBenchmarkNames: PropTypes.arrayOf(PropTypes.string),
   currentBenchmark: PropTypes.string,
-  onSelectBenchmark: PropTypes.func
+  onSelectBenchmark: PropTypes.func,
+  customKernel: PropTypes.shape({
+    name: PropTypes.string,
+    filename: PropTypes.string,
+    content: PropTypes.string
+  }),
+  onUploadCustomKernel: PropTypes.func,
+  onClearCustomKernel: PropTypes.func
 };
 
 export default DesignTab;

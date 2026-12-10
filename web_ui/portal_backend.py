@@ -72,8 +72,8 @@ BENCHMARK_SOURCES: dict[str, list[str]] = {
         "fir.cpp",
     ],
     "bicg": [
-        "dataflow/test/benchmark/CGRA-Bench/kernels/bicg/bicg_int.cpp",
-        "dataflow/test/e2e/bicg/bicg_int.cpp",
+        "dataflow/test/benchmark/CGRA-Bench/kernels/bicg/bicg_int.c",
+        "dataflow/test/benchmark/CGRA-Bench/kernels/bicg/bicg.c",
     ],
     "histogram": [
         "dataflow/test/benchmark/CGRA-Bench/kernels/histogram/histogram_int.cpp",
@@ -83,8 +83,27 @@ BENCHMARK_SOURCES: dict[str, list[str]] = {
     ],
     "axpy": [
         "dataflow/test/benchmark/axpy/axpy_int.cpp",
+        "dataflow/test/benchmark/Zeonica_Testbench/kernel/axpy/axpy_int.cpp",
+    ],
+    "fft": [
+        "dataflow/test/benchmark/CGRA-Bench/kernels/fft/fft_int.c",
+        "dataflow/test/benchmark/CGRA-Bench/kernels/fft/fft.c",
+    ],
+    "gemm": [
+        "dataflow/test/benchmark/CGRA-Bench/kernels/gemm/gemm_int.c",
+        "dataflow/test/benchmark/CGRA-Bench/kernels/gemm/gemm.c",
+    ],
+    "gemv": [
+        "dataflow/test/benchmark/gemv/gemv_int.cpp",
+        "dataflow/test/benchmark/Zeonica_Testbench/kernel/gemv/gemv_int.cpp",
+    ],
+    "spmv": [
+        "dataflow/test/benchmark/CGRA-Bench/kernels/spmv/spmv.c",
     ],
 }
+
+CUSTOM_KERNEL_MAX_BYTES = 256 * 1024
+ALLOWED_CUSTOM_EXTS = {".c", ".cpp", ".cc", ".cxx", ".mlir"}
 
 
 def _iso_now() -> str:
@@ -252,6 +271,17 @@ class PortalBackend:
                 if isinstance(data, dict) and "projects" in data and "jobs" in data:
                     if not any(p.get("id") == "local-default" for p in data["projects"]):
                         data["projects"].insert(0, _default_portal_project())
+                    recovered = False
+                    now = _iso_now()
+                    for job in data["jobs"]:
+                        if job.get("status") in ("queued", "running"):
+                            job["status"] = "failed"
+                            job["error_message"] = "Interrupted by server restart."
+                            job["completed_at"] = now
+                            job["updated_at"] = now
+                            recovered = True
+                    if recovered:
+                        self._save_db_unlocked(data)
                     return data
             except Exception:
                 pass
@@ -428,11 +458,40 @@ class PortalBackend:
                     return candidate
         raise FileNotFoundError(f"Benchmark source not found for '{bench}'")
 
+    def _prepare_custom_kernel(
+        self,
+        custom_kernel: dict[str, Any],
+        bdir: Path,
+        compiler: NeuraCompiler,
+    ) -> tuple[Path, str]:
+        filename = Path(str(custom_kernel.get("filename") or "custom.cpp")).name
+        content = custom_kernel.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise NeuraCompilerError("Uploaded custom kernel file is empty.")
+        if len(content.encode("utf-8")) > CUSTOM_KERNEL_MAX_BYTES:
+            raise NeuraCompilerError(f"Uploaded custom kernel exceeds {CUSTOM_KERNEL_MAX_BYTES // 1024}KB limit.")
+        ext = Path(filename).suffix.lower()
+        if ext not in ALLOWED_CUSTOM_EXTS:
+            raise NeuraCompilerError(f"Unsupported file type '{ext}'. Allowed: {', '.join(sorted(ALLOWED_CUSTOM_EXTS))}")
+
+        src_path = bdir / filename
+        src_path.write_text(content, encoding="utf-8")
+        if ext == ".mlir":
+            return src_path, Path(filename).stem
+        compiled = compiler.compile_source(src_path, bdir)
+        if not compiled.kernels:
+            raise NeuraCompilerError(f"No kernel function found in {filename}")
+        kname = compiled.kernels[0]
+        mlir_path = compiler.extract_kernel_to_mlir(compiled.ir_path, kname, bdir)
+        return mlir_path, kname
+
     def _run_mapping(self, job: dict[str, Any], proj: dict[str, Any]) -> None:
         job_id = job["id"]
         t_start = time.time()
-        raw_benches = (job.get("info") or {}).get("benchmarks") or ["fir"]
+        jinfo = job.get("info") or {}
+        raw_benches = jinfo.get("benchmarks") or ["fir"]
         bench_list = list(raw_benches.keys()) if isinstance(raw_benches, dict) else list(raw_benches)
+        custom_kernel = jinfo.get("custom_kernel") if isinstance(jinfo.get("custom_kernel"), dict) else None
 
         job_dir = self.work_root / "jobs" / job_id
         job_dir.mkdir(parents=True, exist_ok=True)
@@ -451,12 +510,15 @@ class PortalBackend:
             bdir = job_dir / "benchmarks" / bench
             bdir.mkdir(parents=True, exist_ok=True)
             try:
-                src = self._find_benchmark_source(bench)
-                compiled = compiler.compile_source(src, bdir)
-                if not compiled.kernels:
-                    raise NeuraCompilerError(f"No kernel found in {src.name}")
-                kernel_name = compiled.kernels[0]
-                mlir_path = compiler.extract_kernel_to_mlir(compiled.ir_path, kernel_name, bdir)
+                if custom_kernel and (bench == custom_kernel.get("name") or len(bench_list) == 1):
+                    mlir_path, kernel_name = self._prepare_custom_kernel(custom_kernel, bdir, compiler)
+                else:
+                    src = self._find_benchmark_source(bench)
+                    compiled = compiler.compile_source(src, bdir)
+                    if not compiled.kernels:
+                        raise NeuraCompilerError(f"No kernel found in {src.name}")
+                    kernel_name = compiled.kernels[0]
+                    mlir_path = compiler.extract_kernel_to_mlir(compiled.ir_path, kernel_name, bdir)
                 res = compiler.map_kernel(
                     mlir_path,
                     arch_yaml_path,

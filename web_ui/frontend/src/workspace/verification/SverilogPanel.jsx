@@ -133,7 +133,7 @@ function SverilogPanel({ architecture, projectId, onSverilogSuccess, demoMode = 
       {/* Running hint */}
       {isInFlight && (
         <Typography variant="caption" color="text.secondary" sx={{ textAlign: 'center' }}>
-          This may take a minute\u2026
+          This may take a minute…
         </Typography>
       )}
 

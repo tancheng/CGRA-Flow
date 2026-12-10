@@ -593,16 +593,40 @@ class PortalBackend:
         arch_path = build_dir / "arch.yaml"
         dump_yaml(arch_dict, arch_path)
 
-        helper = (
-            "import sys; "
-            f"sys.path.insert(0, {str(self.repo_root)!r}); "
-            "from VectorCGRA.multi_cgra.test.MeshMultiCgraTemplateRTL_test import "
-            "test_mesh_multi_cgra_universal, test_simplified_multi_cgra; "
-            "opts = {'test_verilog': 'zeros', 'test_yosys_verilog': '', "
-            "'dump_textwave': False, 'dump_vcd': False, 'dump_vtb': False, 'max_cycles': None}; "
-            f"test_mesh_multi_cgra_universal(opts, {str(arch_path)!r}); "
-            f"test_simplified_multi_cgra(opts, {str(arch_path)!r})"
-        )
+        helper = f"""
+import os, sys
+sys.path.insert(0, {str(self.repo_root)!r})
+from pymtl3.passes.backends.verilog import VerilogPlaceholderPass, VerilogTranslationPass
+from VectorCGRA.multi_cgra.test import MeshMultiCgraTemplateRTL_test
+from VectorCGRA.cgra.test import CgraTemplateRTL_test
+
+def _translate_only_config(model, cmdline_opts, duts=None):
+    for name in (duts if duts else ['dut']):
+        sub = getattr(model, name, None)
+        if sub is not None:
+            sub.set_metadata(VerilogTranslationPass.enable, True)
+    model.apply(VerilogPlaceholderPass())
+    model.apply(VerilogTranslationPass())
+    return model
+
+def _noop_run_sim(test_harness, max_cycles=200):
+    print("Translation-only SVerilog generation completed.")
+
+MeshMultiCgraTemplateRTL_test.config_model_with_cmdline_opts = _translate_only_config
+MeshMultiCgraTemplateRTL_test.run_sim = _noop_run_sim
+CgraTemplateRTL_test.config_model_with_cmdline_opts = _translate_only_config
+CgraTemplateRTL_test.run_sim = _noop_run_sim
+
+opts = {{
+    'test_verilog': '',
+    'test_yosys_verilog': '',
+    'dump_textwave': False,
+    'dump_vcd': False,
+    'dump_vtb': False,
+    'max_cycles': None,
+}}
+MeshMultiCgraTemplateRTL_test.test_simplified_multi_cgra(opts, {str(arch_path)!r})
+"""
         proc = subprocess.run(
             [sys.executable, "-c", helper],
             cwd=str(verilog_dir),
@@ -613,14 +637,16 @@ class PortalBackend:
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr[-1500:] or proc.stdout[-1500:] or "SVerilog generation failed")
 
-        pickled = verilog_dir / "CgraTemplateRTL__provided__pickled.v"
-        if pickled.is_file():
-            shutil.copy2(pickled, verilog_dir / "design.v")
+        cgra_v_files = sorted(verilog_dir.glob("CgraTemplateRTL__*.v"))
+        if cgra_v_files:
+            shutil.copy2(cgra_v_files[0], verilog_dir / "design.v")
 
         verilog_files: list[dict[str, Any]] = []
-        candidates = sorted(verilog_dir.glob("MeshMultiCgraTemplateRTL__*.v"))
-        if not candidates and (verilog_dir / "design.v").is_file():
-            candidates = [verilog_dir / "design.v"]
+        candidates = (
+            sorted(verilog_dir.glob("MeshMultiCgraTemplateRTL__*.v"))
+            or cgra_v_files
+            or sorted(verilog_dir.glob("*.v"))
+        )
         for vf in candidates[:2]:
             url = self._store_artifact("verilog-files", f"{job_id}/{vf.name}", vf.read_bytes())
             verilog_files.append({"name": vf.name, "publicUrl": url})

@@ -30,30 +30,7 @@ jobs:
     - name: Git Submodule Update
       run: |
         git submodule update --init
-        
 
-    - name: Install LLVM and Clang for CGRA-Mapper
-      run: |
-        dpkg -l | grep llvm
-        sudo apt-get purge llvm-13
-        sudo apt-get purge llvm-14
-        sudo apt-get purge llvm-15
-        sudo apt-get -y update
-        sudo apt-get -y install cmake
-        sudo apt-get -y install llvm-12 llvm-12-dev llvm-12-tools clang-12
-        sudo apt-get -y install build-essential
-
-    - name: Configure CMake for CGRA-Mapper
-      run: cd CGRA-Mapper && mkdir build && cd build && cmake ..
-
-    - name: Build for CGRA-Mapper
-      working-directory: ${{github.workspace}}/CGRA-Mapper/build
-      run: make
-
-    - name: Test for CGRA-Mapper
-      working-directory: ${{github.workspace}}/CGRA-Mapper/test
-      run: sudo ln -sf /usr/bin/opt-12 /usr/bin/opt && source compile.sh
-      
     - name: Set up Python ${{ matrix.python-version }} for VectorCGRA
       uses: actions/setup-python@v3
       with:
@@ -220,6 +197,23 @@ jobs:
         if [ -f "${latest_dir}/tmp-generated-instructions.asm" ]; then
           cp "${latest_dir}/tmp-generated-instructions.asm" "${TMPDIR}/fir/tmp-generated-instructions.asm"
         fi
+
+    - name: Git Submodule Update (Zeonica for E2E)
+      run: git submodule update --init zeonica
+
+    - name: Set up Go (for Zeonica E2E)
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: zeonica/go.mod
+        cache: true
+
+    - name: Run CGRA-Flow unit, UI, and Neura E2E tests
+      working-directory: ${{github.workspace}}
+      run: |
+        sudo apt-get install -y python3-tk
+        pip install pytest PyYAML pillow customtkinter
+        export LLVM_DIR_ROOT="${{github.workspace}}/llvm-project"
+        pytest test/test_arch_yaml.py test/test_cgra_param.py test/test_ui_refactor.py test/test_neura_compiler.py test/test_e2e_flow.py -v --tb=short
 
     - name: Upload dataflow e2e outputs
       uses: actions/upload-artifact@v4

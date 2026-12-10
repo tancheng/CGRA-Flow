@@ -19,9 +19,8 @@ SHELL ["/bin/bash", "-c"]
 
 # Install System Dependencies.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    llvm-12 llvm-12-dev llvm-12-tools clang-12 \
     graphviz libffi-dev python3-tk vim python3.11 python3.11-venv \
-    wget curl git cmake make build-essential ninja-build \
+    wget curl git cmake make build-essential ninja-build lld \
     && curl -sSL https://get.haskellstack.org/ | sh
 
 # Install Go (Required for Zeonica)
@@ -35,10 +34,8 @@ RUN git config --global url."https://github.com/".insteadOf "git@github.com:" \
     && git clone --recursive https://github.com/tancheng/CGRA-Flow.git \
     && ln -s /OpenROAD-flow-scripts/ /WORK_REPO/CGRA-Flow/tools/
 
-# Builds C++ Tools (CGRA-Mapper, Cacti, sv2v)
-RUN cd /WORK_REPO/CGRA-Flow/CGRA-Mapper && \
-    mkdir build && cd build && cmake .. && make -j1 \
-    && cd /WORK_REPO/CGRA-Flow/tools/cacti && make -j1 \
+# Builds C++ Tools (Cacti, sv2v)
+RUN cd /WORK_REPO/CGRA-Flow/tools/cacti && make -j1 \
     && cd /WORK_REPO/CGRA-Flow/tools/sv2v && make -j1
 
 # Setup Zeonica (Install Go Dependencies)

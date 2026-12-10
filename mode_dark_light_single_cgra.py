@@ -12,6 +12,8 @@ from tkinter import filedialog as fd
 
 import customtkinter
 from PIL import Image, ImageTk, ImageFile
+from common.arch_yaml import build_neura_arch_dict, dump_yaml
+from common.neura_compiler import NeuraCompiler, NeuraCompilerError
 
 import argparse
 parser=argparse.ArgumentParser()
@@ -1153,212 +1155,97 @@ def clickCompileApp():
     if not fileName or fileName == "   Not selected yet":
         return
 
-    os.system("mkdir kernel")
-    os.chdir("kernel")
-
-    compileCommand = "clang-12 -emit-llvm -fno-unroll-loops -O3 -o kernel.bc -c " + fileName
-    compileProc = subprocess.Popen([compileCommand, '-u'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
-    (compileOut, compileErr) = compileProc.communicate()
-
-    disassembleCommand = "llvm-dis-12 kernel.bc -o kernel.ll"
-    disassembleProc = subprocess.Popen([disassembleCommand, '-u'], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                       shell=True)
-    (disassembleOut, disassembleErr) = disassembleProc.communicate()
-
-    if compileErr:
+    kernel_dir = os.path.abspath("kernel")
+    try:
+        compiler = NeuraCompiler()
+        compiled = compiler.compile_source(fileName, kernel_dir)
+    except NeuraCompilerError as exc:
         widgets["compileAppShow"].configure(text=u'\u2717\u2717\u2717')
-        os.chdir("..")
-        print("Compile error message: ", compileErr)
-        return
-    if disassembleErr:
-        widgets["compileAppShow"].configure(text=u'\u2717\u2717\u2717')
-        os.chdir("..")
-        print("Disassemble error message: ", disassembleErr)
+        print("Neura compile error: ", exc)
+        tkinter.messagebox.showerror(title="Compilation", message=str(exc))
         return
 
     widgets["compileAppShow"].configure(text=u'\u2713\u2713\u2713')
     paramCGRA.compilationDone = True
-
-    # collect the potentially targeting kernel/function
-    irFile = open('kernel.ll', 'r')
-    irLines = irFile.readlines()
-
-    # Strips the newline character
-    paramCGRA.targetKernels = []
-    for line in irLines:
-        if "define " in line and "{" in line and "@" in line:
-            funcName = line.split("@")[1].split("(")[0]
-            if "main" not in funcName:
-                paramCGRA.targetKernels.append(funcName)
-
-    irFile.close()
+    paramCGRA.targetKernels = list(compiled.kernels)
 
     kernelNameMenu = widgets["kernelNameMenu"]
     kernelPannel = widgets["kernelPannel"]
-    # kernelNameMenu["menu"].delete(0, "end")
     kernelNameMenu.destroy()
-    kernelNameOptions = [kernelName for kernelName in paramCGRA.targetKernels]
-    kernelNameMenu = customtkinter.CTkOptionMenu(kernelPannel, variable=kernelOptions, values=kernelNameOptions)
+    kernelNameOptions = list(paramCGRA.targetKernels) or ["Not selected yet"]
+    kernelNameMenu = customtkinter.CTkOptionMenu(
+        kernelPannel, variable=kernelOptions, values=kernelNameOptions
+    )
     kernelNameMenu.grid(row=2, column=1)
     widgets["kernelNameMenu"] = kernelNameMenu
-    # for kernelName in paramCGRA.targetKernels:
-    #     # kernelNameMenu["menu"].add_command(label=kernelName, command=tkinter._setit(kernelOptions, kernelName))
-    #     print(f'kernelName: {kernelName}')
-    # options.set(my_list[0])
+    if paramCGRA.targetKernels:
+        kernelOptions.set(paramCGRA.targetKernels[0])
+        paramCGRA.targetKernelName = paramCGRA.targetKernels[0]
 
     widgets["generateDFGShow"].configure(text="IDLE")
-
-    os.chdir("..")
 
 
 def clickKernelMenu(*args):
     global paramCGRA
     name = kernelOptions.get()
-    if name == None or name == " " or name == "Not selected yet":
+    if name is None or name == " " or name == "Not selected yet":
         return
     paramCGRA.targetKernelName = name
 
 
-def dumpParamCGRA2JSON(fileName):
-    global paramCGRA
-    paramCGRAJson = {}
-    paramCGRAJson["tiles"] = {}
-    for tile in paramCGRA.tiles:
-        curDict = {}
-        if tile.disabled:
-            curDict["disabled"] = True
-        else:
-            curDict["disabled"] = False
-            if tile.isDefaultFus():
-                curDict["supportAllFUs"] = True
-            else:
-                curDict["supportAllFUs"] = False
-                curDict["supportedFUs"] = []
-                for fuType in tile.fuDict:
-                    if tile.fuDict[fuType] == 1:
-                        curDict["supportedFUs"].append(fuType)
-
-            if (tile.hasFromMem() and tile.fuDict["Ld"] == 1) and \
-                    (tile.hasToMem() and tile.fuDict["St"] == 1):
-                curDict["accessMem"] = True
-
-        paramCGRAJson["tiles"][str(tile.ID)] = curDict
-
-    paramCGRAJson["links"] = []
-    for link in paramCGRA.updatedLinks:
-        curDict = {}
-        srcTile = link.srcTile
-        dstTile = link.dstTile
-        if not link.disabled and not srcTile.disabled and not dstTile.disabled and type(srcTile) != ParamSPM and type(
-                dstTile) != ParamSPM:
-            curDict["srcTile"] = srcTile.ID
-            curDict["dstTile"] = dstTile.ID
-            paramCGRAJson["links"].append(curDict)
-
-    paramCGRAJsonObject = json.dumps(paramCGRAJson, indent=4)
-
-    # Writing to sample.json
-    with open(fileName, "w") as outfile:
-        outfile.write(paramCGRAJsonObject)
-
-
 def clickShowDFG():
-    os.system("mkdir kernel")
-    os.chdir("kernel")
-    fileExist = os.path.exists("kernel.bc")
     global paramCGRA
+    kernel_dir = os.path.abspath("kernel")
+    ir_path = os.path.join(kernel_dir, "kernel-full.ll")
 
-    if not fileExist or not paramCGRA.compilationDone or paramCGRA.targetKernelName == None:
-        os.chdir("..")
-        tkinter.messagebox.showerror(title="DFG Generation",
-                                     message="The compilation and kernel selection need to be done first.")
+    if not os.path.exists(ir_path) or not paramCGRA.compilationDone or paramCGRA.targetKernelName is None:
+        tkinter.messagebox.showerror(
+            title="DFG Generation",
+            message="The compilation and kernel selection need to be done first.",
+        )
         return
 
     paramCGRA.targetKernelName = kernelOptions.get()
+    try:
+        compiler = NeuraCompiler()
+        mlir_path = compiler.extract_kernel_to_mlir(
+            ir_path, paramCGRA.targetKernelName, kernel_dir
+        )
+        valid_tiles = max(len(paramCGRA.getValidTiles()), 1)
+        dfg = compiler.generate_dfg(
+            mlir_path,
+            kernel_dir,
+            kernel_name=paramCGRA.targetKernelName,
+            valid_tile_count=valid_tiles,
+            render_png=True,
+        )
+    except NeuraCompilerError as exc:
+        widgets["generateDFGShow"].configure(text=u'\u2717\u2717\u2717')
+        tkinter.messagebox.showerror(title="DFG Generation", message=str(exc))
+        return
 
-    genDFGJson = {
-        "kernel": paramCGRA.targetKernelName,
-        "targetFunction": False,
-        "targetNested": True,
-        "targetLoopsID": [0],
-        "doCGRAMapping": False,
-        "row": paramCGRA.rows,
-        "column": paramCGRA.columns,
-        "precisionAware": False,
-        "heterogeneity": False,
-        "isTrimmedDemo": True,
-        "heuristicMapping": True,
-        "parameterizableCGRA": True,
-        "diagonalVectorization": False,
-        "bypassConstraint": 8,
-        "isStaticElasticCGRA": False,
-        "ctrlMemConstraint": 200,
-        "regConstraint": 12,
-    }
-
-    json_object = json.dumps(genDFGJson, indent=4)
-
-    with open("param.json", "w") as outfile:
-        outfile.write(json_object)
-
-    dumpParamCGRA2JSON("paramCGRA.json")
-
-    genDFGCommand = "opt-12 -load ../../CGRA-Mapper/build/src/libmapperPass.so -mapperPass ./kernel.bc"
-    print("trying to run opt-12")
-    genDFGProc = subprocess.Popen([genDFGCommand, "-u"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
-
-    with genDFGProc.stdout:
-        for line in iter(genDFGProc.stdout.readline, b''):
-            outputLine = line.decode("ISO-8859-1")
-            print(outputLine)
-            if "DFG node count: " in outputLine:
-                paramCGRA.DFGNodeCount = int(outputLine.split("DFG node count: ")[1].split(";")[0])
-            if "[RecMII: " in outputLine:
-                paramCGRA.recMII = int(outputLine.split("[RecMII: ")[1].split("]")[0])
-
-    (out, err) = genDFGProc.communicate()
-    print("opt-12 out: ", out)
-    print("opt-12 err: ", err)
-
-    paramCGRA.resMII = math.ceil((paramCGRA.DFGNodeCount + 0.0) / len(paramCGRA.getValidTiles())) // 1
+    paramCGRA.DFGNodeCount = dfg.node_count
+    paramCGRA.recMII = dfg.rec_mii
+    paramCGRA.resMII = dfg.res_mii
     widgets["resMIIEntry"].delete(0, tkinter.END)
     widgets["resMIIEntry"].insert(0, paramCGRA.resMII)
-
     widgets["recMIIEntry"].delete(0, tkinter.END)
     widgets["recMIIEntry"].insert(0, paramCGRA.recMII)
 
-    convertCommand = "dot -Tpng " + paramCGRA.targetKernelName + ".dot -o kernel.png"
-    convertProc = subprocess.Popen([convertCommand, "-u"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
-    (out, err) = convertProc.communicate()
-
-    # Gets the size of the whole window
-    master.update_idletasks()
-    window_width = master.winfo_width()
-    window_height = master.winfo_height()
-
-    PIL_image = Image.open("kernel.png")
-    ImageFile.LOAD_TRUNCATED_IMAGES = True
-    PIL_image_stretched = PIL_image.resize((window_width // 6, window_height // 3), Image.Resampling.BILINEAR)
-    PIL_image_stretched = PIL_image_stretched.convert("RGBA")
-    datas = PIL_image_stretched.getdata()
-
-    new_data = []
-    for item in datas:
-        if item[0] == 255 and item[1] == 255 and item[2] == 255:
-            # Makes the white parts of the image white
-            new_data.append((255, 255, 255, 255))
-        else:
-            new_data.append(item)
-    PIL_image_stretched.putdata(new_data)
-
-    # dfgImage = ImageTk.PhotoImage(PIL_image_stretched)
-    dfgImage = customtkinter.CTkImage(PIL_image_stretched, size=(260, 380))
-    images["dfgImage"] = dfgImage  # This is important due to the garbage collection would remove local variable of image
-    widgets["dfgLabel"].configure(image=dfgImage)
+    if dfg.png_path and os.path.exists(dfg.png_path):
+        master.update_idletasks()
+        window_width = max(master.winfo_width(), 600)
+        window_height = max(master.winfo_height(), 400)
+        ImageFile.LOAD_TRUNCATED_IMAGES = True
+        PIL_image = Image.open(dfg.png_path)
+        PIL_image_stretched = PIL_image.resize(
+            (window_width // 6, window_height // 3), Image.Resampling.BILINEAR
+        ).convert("RGBA")
+        dfgImage = customtkinter.CTkImage(PIL_image_stretched, size=(260, 380))
+        images["dfgImage"] = dfgImage
+        widgets["dfgLabel"].configure(image=dfgImage)
 
     widgets["generateDFGShow"].configure(text=u'\u2713\u2713\u2713')
-
-    os.chdir("..")
 
 
 mappingProc = None
@@ -1367,68 +1254,80 @@ mappingProc = None
 def countMapTime():
     global mappingProc
     timeCost = 0.0
-    while mappingProc == None or mappingProc.poll() is None:
+    while mappingProc is None or mappingProc.poll() is None:
         time.sleep(0.1)
         widgets["mapTimeEntry"].delete(0, tkinter.END)
         widgets["mapTimeEntry"].insert(0, round(timeCost, 1))
         timeCost += 0.1
 
 
-def drawSchedule():
+def drawSchedule(mlir_path, arch_yaml_path, kernel_dir, backtrack_config="customized"):
     global mappingProc
-    mappingCommand = "opt-12 -load ../../CGRA-Mapper/build/src/libmapperPass.so -mapperPass ./kernel.bc"
-    mappingProc = subprocess.Popen(["exec " + mappingCommand, '-u'], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   shell=True, bufsize=1)
-    (out, err) = mappingProc.communicate()
-    success = False
-    mappingII = -1
-    line = out.decode("ISO-8859-1")
-    if "Mapping Success" in line:
-        success = True
-    if "[Mapping II: " in line:
-        strMapII = line.split("[Mapping II: ")[1].split("]")[0]
-        mappingII = int(strMapII)
 
-    if not success or mappingII == -1:
-        tkinter.messagebox.showerror(title="DFG mapping", message="Mapping failed.")
-        os.chdir("..")
+    def _track_proc(proc):
+        global mappingProc
+        mappingProc = proc
+
+    try:
+        compiler = NeuraCompiler()
+        result = compiler.map_kernel(
+            mlir_path,
+            arch_yaml_path,
+            kernel_dir,
+            kernel_name=paramCGRA.targetKernelName or "kernel",
+            strategy="heuristic",
+            backtrack_config=backtrack_config,
+            render_dfg_png=True,
+            process_callback=_track_proc,
+        )
+    except NeuraCompilerError as exc:
+        tkinter.messagebox.showerror(title="DFG mapping", message=str(exc))
         return
 
+    if not result.success or result.compiled_ii <= 0:
+        tkinter.messagebox.showerror(
+            title="DFG mapping", message=result.error_message or "Mapping failed."
+        )
+        return
+
+    mappingII = result.compiled_ii
+    if result.dfg_node_count > 0:
+        paramCGRA.DFGNodeCount = result.dfg_node_count
     widgets["mapIIEntry"].delete(0, tkinter.END)
     widgets["mapIIEntry"].insert(0, mappingII)
     widgets["mapSpeedupEntry"].delete(0, tkinter.END)
-    widgets["mapSpeedupEntry"].insert(0, paramCGRA.DFGNodeCount / mappingII)
+    widgets["mapSpeedupEntry"].insert(0, result.speedup)
 
-    # pad contains tile and links
+    for tile in paramCGRA.tiles:
+        tile.mapping = {}
+    for link in paramCGRA.updatedLinks:
+        link.mapping = set()
+
+    schedule = result.schedule
+    for strTileID, cycle_map in schedule.get("tiles", {}).items():
+        tile = paramCGRA.getTileOfID(int(strTileID))
+        if tile is None:
+            continue
+        for strCycle, ops in cycle_map.items():
+            if ops:
+                tile.mapping[int(strCycle)] = ops[0]
+
+    for strSrcTileID, dst_map in schedule.get("links", {}).items():
+        srcTile = paramCGRA.getTileOfID(int(strSrcTileID))
+        if srcTile is None:
+            continue
+        for strDstTileID, cycles in dst_map.items():
+            dstTile = paramCGRA.getTileOfID(int(strDstTileID))
+            if dstTile is None:
+                continue
+            link = paramCGRA.getUpdatedLink(srcTile, dstTile)
+            if link is not None:
+                for cycle in cycles:
+                    link.mapping.add(int(cycle))
+
     tileWidth = paramCGRA.tiles[0].width
     tileHeight = paramCGRA.tiles[0].height
-    padWidth = tileWidth + LINK_LENGTH
-    padHeight = tileHeight + LINK_LENGTH
     baseX = 0
-
-    # load schedule.json for mapping demonstration
-    f = open("schedule.json")
-    schedule = json.load(f)
-
-    # Iterating through the json
-    for strTileID in schedule["tiles"]:
-        tileID = int(strTileID)
-        tile = paramCGRA.getTileOfID(tileID)
-        for strCycle in schedule["tiles"][strTileID]:
-            cycle = int(strCycle)
-            optID = schedule["tiles"][strTileID][strCycle]
-            tile.mapping[cycle] = optID[0]
-
-    for strSrcTileID in schedule["links"]:
-        for strDstTileID in schedule["links"][strSrcTileID]:
-            srcTile = paramCGRA.getTileOfID(int(strSrcTileID))
-            dstTile = paramCGRA.getTileOfID(int(strDstTileID))
-            link = paramCGRA.getUpdatedLink(srcTile, dstTile)
-            for cycle in schedule["links"][strSrcTileID][strDstTileID]:
-                link.mapping.add(cycle)
-
-    f.close()
-    os.chdir("..")
 
     canvas = widgets["mappingCanvas"]
     canvas.delete("all")
@@ -1440,37 +1339,28 @@ def drawSchedule():
     canvas.configure(scrollregion=(0, 0, mappingII * cgraWidth, GRID_HEIGHT + 40 + BORDER))
 
     for ii in range(mappingII):
-        # draw data memory
-        # spmLabel = tkinter.Label(canvas, text="Data\nSPM", fg='black', bg='gray', relief='raised', bd=BORDER,
-        #                          highlightbackground="black", highlightthickness=HIGHLIGHT_THICKNESS)
         spmLabel = customtkinter.CTkButton(canvas, text="Data\nSPM", state='disabled', text_color_disabled='white')
         canvas.create_window(baseX + BORDER, BORDER, window=spmLabel, height=GRID_HEIGHT, width=MEM_WIDTH, anchor="nw")
 
         mapped_tile_color = mapped_tile_color_list[ii % len(mapped_tile_color_list)]
 
-        # draw tiles
         for tile in paramCGRA.tiles:
             if not tile.disabled:
-                button = None
                 if ii in tile.mapping:
-                    # button = tkinter.Label(canvas, text="Opt " + str(tile.mapping[ii]), fg="black", bg="cornflowerblue",
-                    #                        relief="raised", bd=BORDER, highlightbackground="black",
-                    #                        highlightthickness=HIGHLIGHT_THICKNESS)
-                    button = customtkinter.CTkButton(canvas, text="Opt " + str(tile.mapping[ii]), state='disabled',
-                                                     border_width=2,
-                                                     font=customtkinter.CTkFont(weight="bold"),
-                                                     text_color_disabled='black',
-                                                     fg_color=mapped_tile_color,
-                                                     border_color=mapped_tile_color)
+                    button = customtkinter.CTkButton(
+                        canvas, text=str(tile.mapping[ii]), state='disabled', border_width=2,
+                        font=customtkinter.CTkFont(size=10, weight="bold"),
+                        text_color_disabled='black', fg_color=mapped_tile_color,
+                        border_color=mapped_tile_color
+                    )
                 else:
-                    # button = tkinter.Label(canvas, text="Tile " + str(tile.ID), fg="black", bg="grey", relief="raised",
-                    #                        bd=BORDER, highlightbackground="black",
-                    #                        highlightthickness=HIGHLIGHT_THICKNESS)
-                    button = customtkinter.CTkButton(canvas, text="Tile " + str(tile.ID), state='disabled', text_color_disabled='white')
+                    button = customtkinter.CTkButton(
+                        canvas, text="Tile " + str(tile.ID), state='disabled',
+                        text_color_disabled='white'
+                    )
                 posX, posY = tile.getPosXY(baseX + BORDER, BORDER)
                 canvas.create_window(posX, posY, window=button, height=tileHeight, width=tileWidth, anchor="nw")
 
-        # draw links
         for link in paramCGRA.updatedLinks:
             if not link.disabled:
                 srcX, srcY = link.getSrcXY(baseX + BORDER, BORDER)
@@ -1480,10 +1370,11 @@ def drawSchedule():
                 else:
                     canvas.create_line(srcX, srcY, dstX, dstY, arrow=tkinter.LAST, fill=CANVAS_LINE_COLOR)
 
-        # cycleLabel = tkinter.Label(canvas, text="Cycle " + str(ii))
-        cycleLabel = customtkinter.CTkLabel(canvas, text="Cycle " + str(ii) + " ",
-                                            font=customtkinter.CTkFont(size=FRAME_LABEL_FONT_SIZE, weight="bold"))
-        canvas.create_window(baseX + (cgraWidth)/2, GRID_HEIGHT + 30 + BORDER, window=cycleLabel, height=20, width=80)
+        cycleLabel = customtkinter.CTkLabel(
+            canvas, text="Cycle " + str(ii) + " ",
+            font=customtkinter.CTkFont(size=FRAME_LABEL_FONT_SIZE, weight="bold")
+        )
+        canvas.create_window(baseX + (cgraWidth) / 2, GRID_HEIGHT + 30 + BORDER, window=cycleLabel, height=20, width=80)
 
         baseX += GRID_WIDTH + MEM_WIDTH + LINK_LENGTH + 20
         canvas.create_line(baseX - 5, INTERVAL, baseX - 5, GRID_HEIGHT, width=2, dash=(10, 2), fill="grey")
@@ -1491,73 +1382,52 @@ def drawSchedule():
 
 def clickTerminateMapping():
     global mappingProc
-    if mappingProc == None:
+    if mappingProc is None:
         return
-
     if mappingProc.poll() is None:
         mappingProc.kill()
 
-    path = os.getcwd()
-    if path.split("\\")[-1] == "kernel":
-        os.chdir("..")
-
 
 def clickMapDFG():
-    global mappingProc
+    global mappingProc, paramCGRA
     mappingProc = None
     heuristic = mappingAlgoCheckVar.get() == 0
+    backtrack_config = "customized" if heuristic else "exhaustive"
 
-    os.system("mkdir kernel")
-    os.chdir("kernel")
-    fileExist = os.path.exists("kernel.bc")
-    global paramCGRA
+    kernel_dir = os.path.abspath("kernel")
+    ir_path = os.path.join(kernel_dir, "kernel-full.ll")
 
-    if not fileExist or not paramCGRA.compilationDone or paramCGRA.targetKernelName == None:
-        os.chdir("..")
-        # tkinter.messagebox.showerror(title="DFG mapping", message="The compilation and kernel selection need to be done first.")
-        if not fileExist:
-            tkinter.messagebox.showerror(title="DFG mapping", message="The kernel.bc doesn't exist.")
+    if not os.path.exists(ir_path) or not paramCGRA.compilationDone or paramCGRA.targetKernelName is None:
+        if not os.path.exists(ir_path):
+            tkinter.messagebox.showerror(title="DFG mapping", message="The compiled LLVM IR (kernel-full.ll) doesn't exist.")
         if not paramCGRA.compilationDone:
             tkinter.messagebox.showerror(title="DFG mapping", message="The compilation needs to be done first.")
-        if paramCGRA.targetKernelName == None:
+        if paramCGRA.targetKernelName is None:
             tkinter.messagebox.showerror(title="DFG mapping", message="The kernel name is not selected yet.")
         return
 
-    mappingJson = {
-        "kernel": paramCGRA.targetKernelName,
-        "targetFunction": False,
-        "targetNested": True,
-        "targetLoopsID": [0],
-        "doCGRAMapping": True,
-        "row": paramCGRA.rows,
-        "column": paramCGRA.columns,
-        "precisionAware": False,
-        "heterogeneity": False,
-        "isTrimmedDemo": True,
-        "heuristicMapping": heuristic,
-        "parameterizableCGRA": True,
-        "diagonalVectorization": False,
-        "bypassConstraint": 8,
-        "isStaticElasticCGRA": False,
-        "ctrlMemConstraint": paramCGRA.configMemSize,
-        "regConstraint": 12,
-    }
+    try:
+        compiler = NeuraCompiler()
+        mlir_path = compiler.extract_kernel_to_mlir(
+            ir_path, paramCGRA.targetKernelName, kernel_dir
+        )
+    except NeuraCompilerError as exc:
+        tkinter.messagebox.showerror(title="DFG mapping", message=str(exc))
+        return
 
-    mappingJsonObject = json.dumps(mappingJson, indent=4)
-
-    with open("param.json", "w") as outfile:
-        outfile.write(mappingJsonObject)
-
-    dumpParamCGRA2JSON("paramCGRA.json")
-
-    mappingCommand = "opt-12 -load ../../CGRA-Mapper/build/src/libmapperPass.so -mapperPass ./kernel.bc"
+    neura_arch = build_neura_arch_dict(paramCGRA, topology="mesh")
+    arch_yaml_path = dump_yaml(neura_arch, os.path.join(kernel_dir, "neura_arch.yaml"))
 
     widgets["mapTimeEntry"].delete(0, tkinter.END)
     widgets["mapTimeEntry"].insert(0, 0)
 
-    drawer = threading.Thread(target=drawSchedule)
+    drawer = threading.Thread(
+        target=drawSchedule,
+        args=(mlir_path, arch_yaml_path, kernel_dir, backtrack_config),
+        daemon=True,
+    )
     drawer.start()
-    timer = threading.Thread(target=countMapTime)
+    timer = threading.Thread(target=countMapTime, daemon=True)
     timer.start()
 
 

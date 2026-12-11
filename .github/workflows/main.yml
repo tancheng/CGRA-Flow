@@ -150,7 +150,7 @@ jobs:
     - name: Build dataflow
       working-directory: ${{github.workspace}}
       run: |
-        LLVM_DIR_ROOT=${{github.workspace}}/llvm-project PYTHON_EXECUTABLE=$(which python3) ./scripts/build_dataflow.sh
+        LLVM_DIR_ROOT=${{github.workspace}}/llvm-project PYTHON_EXECUTABLE=$(which python3) ./tools/build_dataflow.sh
 
     - name: Install NumPy 1.x for torch-mlir
       run: pip install "numpy<2.0"

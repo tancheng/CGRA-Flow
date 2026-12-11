@@ -7,6 +7,7 @@ on:
       - "common/**"
       - "web_ui/**"
       - "tools/rtl2layout.sh"
+      - "tools/build_dataflow.sh"
       - "docker/Dockerfile.local-web-ui"
       - "test/test_web_ui.py"
       - ".github/workflows/local-web-ui-image.yml"

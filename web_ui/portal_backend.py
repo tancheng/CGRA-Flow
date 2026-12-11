@@ -31,7 +31,7 @@ import yaml
 from common.arch_yaml import FlowList, dump_yaml
 from common.constants import fuTypeList
 from common.neura_compiler import NeuraCompiler, NeuraCompilerError, NeuraToolchain
-from ui.runners import prepare_openroad_files, run_cacti_estimation
+from common.tool_runners import prepare_openroad_files, run_cacti_estimation
 
 # Maps Portal UI camelCase FU keys -> Neura / VectorCGRA canonical FU names.
 UI_FU_TO_NEURA: dict[str, list[str]] = {

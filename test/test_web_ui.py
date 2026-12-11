@@ -182,3 +182,49 @@ def test_http_server_portal_db_and_csrf_guards(tmp_path: Path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_tool_runners_cacti_yosys_and_openroad(tmp_path: Path):
+    import os
+    from common.tool_runners import parse_cacti_output, parse_yosys_area, prepare_openroad_files
+
+    cacti_sample = (
+        "Power Components:\n"
+        "  Data array: Total dynamic read energy/access  (nJ): 0.05\n"
+        "  Data side (with Output driver) (ns): 2.0\n"
+        "  Data array: Area (mm2): 0.123\n"
+    )
+    res = parse_cacti_output(cacti_sample)
+    assert res is not None and abs(res.spm_power_mw - 25.0) < 1e-6 and abs(res.spm_area_mm2 - 0.123) < 1e-6
+    assert parse_cacti_output("invalid output") is None
+
+    yosys_sample = "   Chip area for top module '\\CgraTemplateRTL': 125000.0\n"
+    area = parse_yosys_area(yosys_sample)
+    assert area is not None and abs(area - 0.125) < 1e-9
+
+    cwd_before = os.getcwd()
+    v_dir = tmp_path / "build" / "verilog"
+    v_dir.mkdir(parents=True)
+    (v_dir / "design.v").write_text(
+        "module CgraTemplateRTL__abc123 (\n  input logic clk\n);\nendmodule\n",
+        encoding="utf-8",
+    )
+    sdc = tmp_path / "constraint.sdc"
+    sdc.write_text("create_clock -period 10 [get_ports clk]\n", encoding="utf-8")
+    cfg = tmp_path / "config.mk"
+    cfg.write_text("export PLATFORM = sky130hd\nexport DESIGN_NAME = CgraTemplateRTL\n", encoding="utf-8")
+    orfs_dir = tmp_path / "orfs_flow"
+
+    dst_cfg = prepare_openroad_files(
+        tmp_path,
+        platform_name="asap7",
+        constraint_file=sdc,
+        config_file=cfg,
+        verilog_dir=v_dir,
+        orfs_flow_dir=orfs_dir,
+        run_sv2v=False,
+    )
+    assert os.getcwd() == cwd_before
+    copied_v = (orfs_dir / "designs" / "src" / "CgraTemplateRTL" / "CgraTemplateRTL.v").read_text(encoding="utf-8")
+    assert copied_v.startswith("module CgraTemplateRTL (\n  input logic clk\n")
+    assert dst_cfg.read_text(encoding="utf-8").splitlines()[0] == "export PLATFORM         = asap7"

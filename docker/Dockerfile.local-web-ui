@@ -19,6 +19,7 @@ RUN git clone --depth 1 --branch "${UI_REF}" "${UI_REPO}" . \
 
 FROM ghcr.io/tancheng/cgra-flow:pr118-demo
 
+COPY common /WORK_REPO/CGRA-Flow/common
 COPY web_ui /WORK_REPO/CGRA-Flow/web_ui
 COPY --from=ui-builder /ui/dist /WORK_REPO/CGRA-Flow/web_ui/static
 COPY test/test_web_ui.py /WORK_REPO/CGRA-Flow/test/test_web_ui.py

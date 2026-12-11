@@ -53,81 +53,49 @@ docker run --rm --platform linux/amd64 -p 127.0.0.1:8080:8080 ghcr.io/tancheng/c
 ```
 Then open **http://localhost:8080** in your browser (no login or cloud account required).
 
-### Desktop CustomTkinter GUI (X11)
-If you prefer the legacy desktop CustomTkinter GUI, a script is provided for setting up the X11 display:
+### Headless Development Container
+If you don't need the Web UI and want an interactive shell with the toolchain pre-installed:
 ```sh
- docker pull cgra/neura-flow:latest
-
- # For Mac users:
- sh ./run_mac_docker.sh
-
- # Windows Docker customtkinter style UI (Please setup GUI (X-11) first)
- # In WSL, execute below script, it will enter container and config x11 DISPLAY automatically
- sh ./run_windows_docker.sh
-
- # Don't forget to activate the python virtual environment once you are in the container:
- source /WORK_REPO/venv/bin/activate
-```
-
-Otherwise, if you don't need the GUI, development can be performed in the container with the environment well set up:
-```sh
- docker pull cgra/neura-flow:latest
- docker run -it cgra/neura-flow:latest
- source /WORK_REPO/venv/bin/activate
+docker pull cgra/neura-flow:latest
+docker run -it cgra/neura-flow:latest
+source /WORK_REPO/venv/bin/activate
 ```
 
 Building Docker Image from Dockerfile
 --------------------------------------------------------
-If you prefer to build the Docker image locally:
+If you prefer to build the base toolchain image or the Local Web UI image locally:
 
 ```sh
- # For Intel/AMD CPU(x86_64)
- docker build -t cgra/neura-flow:latest .
- # For Apple Silicon(arm64)
- docker buildx build --platform linux/amd64 -t cgra/neura-flow:latest .
+# Build the Local Web UI image (Intel/AMD x86_64 or Apple Silicon via --platform linux/amd64)
+docker build --platform linux/amd64 -f docker/Dockerfile.local-web-ui -t cgra-flow:local-web-ui .
 ```
 
-Execution
+Execution (Manual / Local Workstation)
 --------------------------------------------------------
 ```sh
- # Startup theme mode selector UI
- python launch.py
+# Start the local offline Web UI server on http://127.0.0.1:8080
+python -m web_ui.server --host 127.0.0.1 --port 8080
 ```
-
-
-Mac user [debugging and troubleshooting steps doc](/doc/debug/DEBUGGING.md)
---------------------------------------------------------
 
 Installation
 --------------------------------------------------------
 
-CGRA-Flow requires Python3.7.
+CGRA-Flow requires Python 3.11+.
 
-Refer to the build [scripts](https://github.com/tancheng/CGRA-Flow/blob/master/.github/workflows/main.yml) or look into specific repo for the manual installation if you don't want to use docker.
+Refer to the build [scripts](https://github.com/tancheng/CGRA-Flow/blob/master/.github/workflows/main.yml) or look into specific submodules for manual installation if you prefer not to use Docker.
 
 Contribution Guide
 --------------------------------------------------------
 👋 Welcome Contributors!
 
-To contribute to this project, you can clone the Github repository and mount it as a volume 
-in the Docker container. This allow you to edit code on your host machine while testing changes inside
-the container environment.
-Update the Docker run command to mount your local repository(take `run_windows_docker.sh` as an example):
+To contribute to this project, you can clone the GitHub repository and mount it into the Docker container so you can edit code on your host machine while testing inside the container environment:
 ```shell
-IMAGE=cgra/neura-flow:latest
-CONTAINER=neuraflow
-XSOCK=/tmp/.X11-unix
-# for developer: mount the upstream repo to the container.
-# Please update the path to the actual path on your machine.
-MOUNT_PATH=/path/to/your/cloned/CGRA-Flow:/path/to/container
-sudo docker run \
-    -it \
-    --name=$CONTAINER \
-    -v $XSOCK:$XSOCK:rw \
-    -v $MOUNT_PATH \
-    -e DISPLAY=$DISPLAY \
-    $IMAGE \
-    /bin/bash
+docker run --rm -it \
+    --platform linux/amd64 \
+    -p 127.0.0.1:8080:8080 \
+    -v /path/to/your/cloned/CGRA-Flow/common:/WORK_REPO/CGRA-Flow/common \
+    -v /path/to/your/cloned/CGRA-Flow/web_ui:/WORK_REPO/CGRA-Flow/web_ui \
+    ghcr.io/tancheng/cgra-flow:local-web-ui
 ```
 
 Citation

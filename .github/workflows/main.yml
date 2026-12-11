@@ -207,13 +207,12 @@ jobs:
         go-version-file: zeonica/go.mod
         cache: true
 
-    - name: Run CGRA-Flow unit, UI, and Neura E2E tests
+    - name: Run CGRA-Flow unit, Web UI, and Neura E2E tests
       working-directory: ${{github.workspace}}
       run: |
-        sudo apt-get install -y python3-tk
-        pip install pytest PyYAML pillow customtkinter
+        pip install pytest PyYAML
         export LLVM_DIR_ROOT="${{github.workspace}}/llvm-project"
-        pytest test/test_arch_yaml.py test/test_cgra_param.py test/test_ui_refactor.py test/test_neura_compiler.py test/test_e2e_flow.py -v --tb=short
+        pytest test/test_arch_yaml.py test/test_cgra_param.py test/test_web_ui.py test/test_neura_compiler.py test/test_e2e_flow.py -v --tb=short
 
     - name: Upload dataflow e2e outputs
       uses: actions/upload-artifact@v4

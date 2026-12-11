@@ -4,6 +4,7 @@ on:
   push:
     branches: [ "master" ]
     paths:
+      - "common/**"
       - "web_ui/**"
       - "docker/Dockerfile.local-web-ui"
       - "test/test_web_ui.py"

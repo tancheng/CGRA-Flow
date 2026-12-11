@@ -113,6 +113,15 @@ def test_portal_backend_recovers_stale_jobs_array_insert_and_storage(tmp_path: P
     )
     assert created["name"] == "P2" and created["data"]["architecture"]["multiCgraRows"] == 1
 
+    # Malformed batch insert must reject without leaving partial rows behind
+    before_count = len(backend.query({"table": "projects", "op": "select"}))
+    try:
+        backend.query({"table": "projects", "op": "insert", "payload": [{"name": "Partial"}, 42]})
+        raise AssertionError("Expected ValueError for non-dict batch item")
+    except ValueError:
+        pass
+    assert len(backend.query({"table": "projects", "op": "select"})) == before_count
+
     stale = backend.query({"table": "jobs", "op": "select", "filters": [{"op": "eq", "col": "id", "val": "stale-1"}], "single": True})
     assert stale["status"] == "failed"
     assert "restart" in (stale.get("error_message") or "").lower()
@@ -123,7 +132,9 @@ def test_portal_backend_recovers_stale_jobs_array_insert_and_storage(tmp_path: P
     assert resolved is not None and resolved.read_bytes() == b'{"ok":true}'
 
 
-def test_http_server_portal_db_and_storage_endpoints(tmp_path: Path):
+def test_http_server_portal_db_and_csrf_guards(tmp_path: Path):
+    import urllib.error
+
     server = create_server(host="127.0.0.1", port=0, repo_root=tmp_path)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -139,6 +150,32 @@ def test_http_server_portal_db_and_storage_endpoints(tmp_path: Path):
             {"table": "projects", "op": "select", "filters": [{"op": "eq", "col": "id", "val": "local-default"}], "single": True},
         )
         assert st == 200 and res["data"]["id"] == "local-default"
+
+        # Non-JSON Content-Type POST is rejected with 403
+        bad_ct = urllib.request.Request(
+            f"{base}/api/db/query",
+            data=b'{"table":"projects","op":"delete"}',
+            method="POST",
+            headers={"Content-Type": "text/plain"},
+        )
+        try:
+            urllib.request.urlopen(bad_ct, timeout=5)
+            raise AssertionError("Expected 403 for text/plain POST")
+        except urllib.error.HTTPError as err:
+            assert err.code == 403
+
+        # Cross-origin POST is rejected with 403
+        bad_origin = urllib.request.Request(
+            f"{base}/api/db/query",
+            data=b'{"table":"projects","op":"delete"}',
+            method="POST",
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+        )
+        try:
+            urllib.request.urlopen(bad_origin, timeout=5)
+            raise AssertionError("Expected 403 for cross-origin POST")
+        except urllib.error.HTTPError as err:
+            assert err.code == 403
 
         assert set(["bicg", "fir", "histogram", "relu", "axpy", "fft", "gemm", "gemv", "spmv"]).issubset(BENCHMARK_SOURCES.keys())
     finally:

@@ -104,8 +104,24 @@ def make_handler(app: CGRAFlowApp, static_dir: Path = STATIC_DIR) -> type[BaseHT
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
+        def _check_post_csrf(self) -> Optional[str]:
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return "Content-Type must be application/json."
+            origin = self.headers.get("Origin")
+            if origin:
+                origin_host = urlparse(origin).netloc.lower()
+                req_host = (self.headers.get("Host") or "").strip().lower()
+                if not origin_host or (req_host and origin_host != req_host):
+                    return f"Cross-origin POST rejected (Origin '{origin}' != Host '{req_host}')."
+            return None
+
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
+            csrf_err = self._check_post_csrf()
+            if csrf_err:
+                self._send_json({"error": csrf_err}, status=HTTPStatus.FORBIDDEN)
+                return
             try:
                 body = self._read_json()
                 if path == "/api/db/query":

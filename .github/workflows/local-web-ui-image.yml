@@ -1,0 +1,41 @@
+name: Build and Push Local Web UI Image
+
+on:
+  push:
+    branches: [ "master" ]
+    paths:
+      - "web_ui/**"
+      - "docker/Dockerfile.local-web-ui"
+      - "test/test_web_ui.py"
+      - ".github/workflows/local-web-ui-image.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout CGRA-Flow
+        uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ghcr.io/tancheng/cgra-flow:local-web-ui
+        run: |
+          docker build \
+            --provenance=false \
+            --sbom=false \
+            --label "org.opencontainers.image.source=https://github.com/tancheng/CGRA-Flow" \
+            --label "org.opencontainers.image.description=CGRA-Flow local offline Web UI with full hardware/compiler toolchain" \
+            -f docker/Dockerfile.local-web-ui \
+            -t ghcr.io/tancheng/cgra-flow:local-web-ui \
+            .
+          docker push ghcr.io/tancheng/cgra-flow:local-web-ui

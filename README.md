@@ -45,7 +45,16 @@ The Neura artifact is available on the [neura-asplos-ae](https://github.com/tanc
 > You can switch to a machine with larger memory capacity to proceed with RTL2Layout.
 > We provided a RTL2Layout [script](https://github.com/tancheng/CGRA-Flow/blob/master/Rtl2Layout.sh) without invoking the GUI. Please ensure to modify any custom parameters accordingly.
 
-As CGRA-Flow requires GUI, a script is provided for setting up the display:
+### Local Web UI (Recommended — Mac / Linux / Windows, no X11 needed)
+Run the full-toolchain offline Web UI (Design, Neura Mapping, VectorCGRA RTL Tests & SVerilog, CACTI/Yosys Synthesis, and OpenROAD Layout) in one command:
+```sh
+docker pull --platform linux/amd64 ghcr.io/tancheng/cgra-flow:local-web-ui
+docker run --rm --platform linux/amd64 -p 8080:8080 ghcr.io/tancheng/cgra-flow:local-web-ui
+```
+Then open **http://localhost:8080** in your browser (no login or cloud account required).
+
+### Desktop CustomTkinter GUI (X11)
+If you prefer the legacy desktop CustomTkinter GUI, a script is provided for setting up the X11 display:
 ```sh
  docker pull cgra/neura-flow:latest
 

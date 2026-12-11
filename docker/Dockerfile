@@ -72,7 +72,7 @@ RUN cd /WORK_REPO \
 # Build dataflow
 RUN source /WORK_REPO/venv/bin/activate && \
     cd /WORK_REPO/CGRA-Flow && \
-    LLVM_DIR_ROOT=/WORK_REPO/llvm-project ./scripts/build_dataflow.sh
+    LLVM_DIR_ROOT=/WORK_REPO/llvm-project ./tools/build_dataflow.sh
 
 # Install dependencies for dataflow testing (torch, torch-mlir, numpy)
 RUN source /WORK_REPO/venv/bin/activate && \

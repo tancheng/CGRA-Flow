@@ -135,7 +135,7 @@ class NeuraToolchain:
         if mlir_neura_opt is None:
             raise NeuraCompilerError(
                 "Required Neura compiler binary 'mlir-neura-opt' not found. "
-                "Build dataflow via ./scripts/build_dataflow.sh or set NEURA_OPT_BIN."
+                "Build dataflow via ./tools/build_dataflow.sh or set NEURA_OPT_BIN."
             )
 
         dot_bin = shutil.which("dot")

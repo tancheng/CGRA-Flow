@@ -93,9 +93,9 @@ def test_cgra_mapper_completely_removed():
     assert "CGRA-Mapper" not in gitmodules
 
     checked_files = [
-        REPO_ROOT / "mode_dark_light.py",
-        REPO_ROOT / "mode_classic.py",
-        REPO_ROOT / "mode_dark_light_single_cgra.py",
+        REPO_ROOT / "web_ui" / "portal_backend.py",
+        REPO_ROOT / "web_ui" / "server.py",
+        REPO_ROOT / "common" / "tool_runners.py",
         REPO_ROOT / "docker" / "Dockerfile",
         REPO_ROOT / ".github" / "workflows" / "main.yml",
     ]

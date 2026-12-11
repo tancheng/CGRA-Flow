@@ -31,7 +31,7 @@ import yaml
 from common.arch_yaml import FlowList, dump_yaml
 from common.constants import fuTypeList
 from common.neura_compiler import NeuraCompiler, NeuraCompilerError, NeuraToolchain
-from ui.runners import prepare_openroad_files, run_cacti_estimation
+from common.tool_runners import prepare_openroad_files, run_cacti_estimation
 
 # Maps Portal UI camelCase FU keys -> Neura / VectorCGRA canonical FU names.
 UI_FU_TO_NEURA: dict[str, list[str]] = {
@@ -438,10 +438,12 @@ class PortalBackend:
 
             if op == "insert":
                 now = _iso_now()
-                raw_items = payload if isinstance(payload, list) else [payload or {}]
-                inserted: list[dict[str, Any]] = []
+                raw_items = payload if isinstance(payload, list) else [payload if payload is not None else {}]
+                prepared: list[dict[str, Any]] = []
                 for raw_item in raw_items:
-                    item = dict(raw_item or {})
+                    if not isinstance(raw_item, dict):
+                        raise ValueError("Each inserted row must be a JSON object.")
+                    item = dict(raw_item)
                     raw_id = item.get("id")
                     item["id"] = _safe_id(raw_id, str(uuid.uuid4())) if raw_id else str(uuid.uuid4())
                     item.setdefault("user_id", "local-user")
@@ -451,9 +453,14 @@ class PortalBackend:
                         item.setdefault("status", "queued")
                         item.setdefault("info", {})
                         item.setdefault("error_message", None)
-                        spawn_job_ids.append(item["id"])
+                    prepared.append(item)
+
+                inserted: list[dict[str, Any]] = []
+                for item in prepared:
                     rows.append(item)
                     inserted.append(dict(item))
+                    if table == "jobs":
+                        spawn_job_ids.append(item["id"])
                 self._save_db_unlocked()
                 if single or maybe_single:
                     res: Any = inserted[0] if inserted else None
@@ -701,6 +708,11 @@ class PortalBackend:
         dump_yaml(arch_dict, arch_path)
 
         mc_def = arch_dict.get("multi_cgra_defaults") or {}
+        data_nbits = int((mc_def.get("memory") or {}).get("data bitwidth", 32))
+        if data_nbits != 32:
+            raise ValueError(
+                f"VectorCGRA SVerilog translation with IEEE-754 single-precision FUs requires dataBitwidth = 32 (current design has {data_nbits})."
+            )
         mc_rows = int(mc_def.get("rows", 1))
         mc_cols = int(mc_def.get("columns", 1))
         num_cgras = mc_rows * mc_cols

@@ -113,6 +113,15 @@ def test_portal_backend_recovers_stale_jobs_array_insert_and_storage(tmp_path: P
     )
     assert created["name"] == "P2" and created["data"]["architecture"]["multiCgraRows"] == 1
 
+    # Malformed batch insert must reject without leaving partial rows behind
+    before_count = len(backend.query({"table": "projects", "op": "select"}))
+    try:
+        backend.query({"table": "projects", "op": "insert", "payload": [{"name": "Partial"}, 42]})
+        raise AssertionError("Expected ValueError for non-dict batch item")
+    except ValueError:
+        pass
+    assert len(backend.query({"table": "projects", "op": "select"})) == before_count
+
     stale = backend.query({"table": "jobs", "op": "select", "filters": [{"op": "eq", "col": "id", "val": "stale-1"}], "single": True})
     assert stale["status"] == "failed"
     assert "restart" in (stale.get("error_message") or "").lower()
@@ -123,7 +132,9 @@ def test_portal_backend_recovers_stale_jobs_array_insert_and_storage(tmp_path: P
     assert resolved is not None and resolved.read_bytes() == b'{"ok":true}'
 
 
-def test_http_server_portal_db_and_storage_endpoints(tmp_path: Path):
+def test_http_server_portal_db_and_csrf_guards(tmp_path: Path):
+    import urllib.error
+
     server = create_server(host="127.0.0.1", port=0, repo_root=tmp_path)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -140,7 +151,93 @@ def test_http_server_portal_db_and_storage_endpoints(tmp_path: Path):
         )
         assert st == 200 and res["data"]["id"] == "local-default"
 
+        # Non-JSON Content-Type POST is rejected with 403
+        bad_ct = urllib.request.Request(
+            f"{base}/api/db/query",
+            data=b'{"table":"projects","op":"delete"}',
+            method="POST",
+            headers={"Content-Type": "text/plain"},
+        )
+        try:
+            urllib.request.urlopen(bad_ct, timeout=5)
+            raise AssertionError("Expected 403 for text/plain POST")
+        except urllib.error.HTTPError as err:
+            assert err.code == 403
+
+        # Cross-origin, scheme-mismatched, and malformed Origin POSTs are rejected with 403
+        for bad_orig in ("https://evil.example", f"https://127.0.0.1:{port}", "http://["):
+            bad_origin = urllib.request.Request(
+                f"{base}/api/db/query",
+                data=b'{"table":"projects","op":"delete"}',
+                method="POST",
+                headers={"Content-Type": "application/json", "Origin": bad_orig},
+            )
+            try:
+                urllib.request.urlopen(bad_origin, timeout=5)
+                raise AssertionError(f"Expected 403 for Origin={bad_orig}")
+            except urllib.error.HTTPError as err:
+                assert err.code == 403
+
+        # DNS rebinding: matching non-loopback Origin and Host are rejected with 403
+        rebind = urllib.request.Request(
+            f"{base}/api/db/query",
+            data=b'{"table":"projects","op":"delete"}',
+            method="POST",
+            headers={"Content-Type": "application/json", "Origin": f"http://attacker.example:{port}", "Host": f"attacker.example:{port}"},
+        )
+        try:
+            urllib.request.urlopen(rebind, timeout=5)
+            raise AssertionError("Expected 403 for rebound Host")
+        except urllib.error.HTTPError as err:
+            assert err.code == 403
+
         assert set(["bicg", "fir", "histogram", "relu", "axpy", "fft", "gemm", "gemv", "spmv"]).issubset(BENCHMARK_SOURCES.keys())
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_tool_runners_cacti_yosys_and_openroad(tmp_path: Path):
+    import os
+    from common.tool_runners import parse_cacti_output, parse_yosys_area, prepare_openroad_files
+
+    cacti_sample = (
+        "Power Components:\n"
+        "  Data array: Total dynamic read energy/access  (nJ): 0.05\n"
+        "  Data side (with Output driver) (ns): 2.0\n"
+        "  Data array: Area (mm2): 0.123\n"
+    )
+    res = parse_cacti_output(cacti_sample)
+    assert res is not None and abs(res.spm_power_mw - 25.0) < 1e-6 and abs(res.spm_area_mm2 - 0.123) < 1e-6
+    assert parse_cacti_output("invalid output") is None
+
+    yosys_sample = "   Chip area for top module '\\CgraTemplateRTL': 125000.0\n"
+    area = parse_yosys_area(yosys_sample)
+    assert area is not None and abs(area - 0.125) < 1e-9
+
+    cwd_before = os.getcwd()
+    v_dir = tmp_path / "build" / "verilog"
+    v_dir.mkdir(parents=True)
+    (v_dir / "design.v").write_text(
+        "module CgraTemplateRTL__abc123 (\n  input logic clk\n);\nendmodule\n",
+        encoding="utf-8",
+    )
+    sdc = tmp_path / "constraint.sdc"
+    sdc.write_text("create_clock -period 10 [get_ports clk]\n", encoding="utf-8")
+    cfg = tmp_path / "config.mk"
+    cfg.write_text("export PLATFORM = sky130hd\nexport DESIGN_NAME = CgraTemplateRTL\n", encoding="utf-8")
+    orfs_dir = tmp_path / "orfs_flow"
+
+    dst_cfg = prepare_openroad_files(
+        tmp_path,
+        platform_name="asap7",
+        constraint_file=sdc,
+        config_file=cfg,
+        verilog_dir=v_dir,
+        orfs_flow_dir=orfs_dir,
+        run_sv2v=False,
+    )
+    assert os.getcwd() == cwd_before
+    copied_v = (orfs_dir / "designs" / "src" / "CgraTemplateRTL" / "CgraTemplateRTL.v").read_text(encoding="utf-8")
+    assert copied_v.startswith("module CgraTemplateRTL (\n  input logic clk\n")
+    assert dst_cfg.read_text(encoding="utf-8").splitlines()[0] == "export PLATFORM         = asap7"

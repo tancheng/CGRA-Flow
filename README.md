@@ -17,7 +17,7 @@ CGRA-Flow is an integrated framework for CGRA compilation, exploration, synthesi
 
 User Interface Snapshot/Demo
 --------------------------------------------------------------------------
-![20241028](https://github.com/tancheng/CGRA-Flow/blob/master/doc/neura-flow.gif)
+![Neura-Flow demo 20260307](https://github.com/user-attachments/assets/bb8ae79b-ecf5-4b13-ade3-935b39a449c5)
 
 An online demo of the web UI is available at https://cgra-flow.vercel.app (click "Try as Guest", no sign-up needed). It supports visual architecture design, built-in and custom C/C++/MLIR kernel compilation & mapping, DFG/instruction visualization, PyMTL3 RTL component tests, and SystemVerilog generation; logic synthesis and physical layout require a local Docker runner. The web UI source is at [tancheng/cgra-flow-ui](https://github.com/tancheng/cgra-flow-ui). To explore the full RTL-to-layout flow, please set up CGRA-Flow locally or leverage the Docker image.
 
@@ -43,82 +43,71 @@ The Neura artifact is available on the [neura-asplos-ae](https://github.com/tanc
 > If you encounter an OOM (out of memory) error during the RTL2Layout stage, this indicates insufficient memory on your machine.
 > Based on our experience, routing for a single CGRA with 2×2 tiles requires approximately 100 GB of memory.
 > You can switch to a machine with larger memory capacity to proceed with RTL2Layout.
-> We provided a RTL2Layout [script](https://github.com/tancheng/CGRA-Flow/blob/master/Rtl2Layout.sh) without invoking the GUI. Please ensure to modify any custom parameters accordingly.
+> We provided a headless RTL2Layout script at [tools/rtl2layout.sh](tools/rtl2layout.sh) without invoking the GUI. Please ensure to modify any custom parameters accordingly.
 
-As CGRA-Flow requires GUI, a script is provided for setting up the display:
+### Local Web UI (Recommended — Mac / Linux / Windows, no X11 needed)
+Run the full-toolchain offline Web UI (Design, Neura Mapping, VectorCGRA RTL Tests & SVerilog, CACTI/Yosys Synthesis, and OpenROAD Layout) in one command:
 ```sh
- docker pull cgra/neura-flow:latest
-
- # For Mac users:
- sh ./run_mac_docker.sh
-
- # Windows Docker customtkinter style UI (Please setup GUI (X-11) first)
- # In WSL, execute below script, it will enter container and config x11 DISPLAY automatically
- sh ./run_windows_docker.sh
-
- # Don't forget to activate the python virtual environment once you are in the container:
- source /WORK_REPO/venv/bin/activate
+docker pull --platform linux/amd64 ghcr.io/tancheng/cgra-flow:local-web-ui
+docker run --rm --platform linux/amd64 -p 127.0.0.1:8080:8080 ghcr.io/tancheng/cgra-flow:local-web-ui
 ```
+Then open **http://localhost:8080** in your browser (no login or cloud account required).
 
-Otherwise, if you don't need the GUI, development can be performed in the container with the environment well set up:
+### Headless Development Container
+If you don't need the Web UI and want an interactive shell with the toolchain pre-installed:
 ```sh
- docker pull cgra/neura-flow:latest
- docker run -it cgra/neura-flow:latest
- source /WORK_REPO/venv/bin/activate
+docker pull cgra/neura-flow:latest
+docker run -it cgra/neura-flow:latest bash
+source /WORK_REPO/venv/bin/activate
 ```
 
 Building Docker Image from Dockerfile
 --------------------------------------------------------
-If you prefer to build the Docker image locally:
+If you prefer to build the base toolchain image or the Local Web UI image locally:
 
 ```sh
- # For Intel/AMD CPU(x86_64)
- docker build -t cgra/neura-flow:latest .
- # For Apple Silicon(arm64)
- docker buildx build --platform linux/amd64 -t cgra/neura-flow:latest .
+# Build the base toolchain image
+docker build --platform linux/amd64 -f docker/Dockerfile -t cgra-flow:base .
+
+# Build and run the Local Web UI image (Intel/AMD x86_64 or Apple Silicon via --platform linux/amd64)
+docker build --platform linux/amd64 -f docker/Dockerfile.local-web-ui -t cgra-flow:local-web-ui .
+docker run --rm --platform linux/amd64 -p 127.0.0.1:8080:8080 cgra-flow:local-web-ui
 ```
 
-Execution
+Execution (Manual / Local Workstation)
 --------------------------------------------------------
+Building the frontend bundle requires Node.js 22 (with npm), in addition to the toolchain from [Installation](#installation).
 ```sh
- # Startup theme mode selector UI
- python launch.py
+# 1. Build the Web UI frontend bundle in local offline mode (once); the old bundle is replaced only after a successful build
+git clone --depth 1 https://github.com/tancheng/cgra-flow-ui.git /tmp/cgra-flow-ui
+(cd /tmp/cgra-flow-ui && npm ci && VITE_LOCAL_MODE=true npm run build) && rm -rf web_ui/static && mkdir -p web_ui/static && cp -r /tmp/cgra-flow-ui/dist/. web_ui/static/
+
+# 2. Start the local offline Web UI server on http://127.0.0.1:8080
+python -m web_ui.server --host 127.0.0.1 --port 8080
 ```
-
-
-Mac user [debugging and troubleshooting steps doc](/doc/debug/DEBUGGING.md)
---------------------------------------------------------
 
 Installation
 --------------------------------------------------------
 
-CGRA-Flow requires Python3.7.
+CGRA-Flow requires Python 3.11+.
 
-Refer to the build [scripts](https://github.com/tancheng/CGRA-Flow/blob/master/.github/workflows/main.yml) or look into specific repo for the manual installation if you don't want to use docker.
+Refer to the build [scripts](https://github.com/tancheng/CGRA-Flow/blob/master/.github/workflows/main.yml) or look into specific submodules for manual installation if you prefer not to use Docker.
 
 Contribution Guide
 --------------------------------------------------------
 👋 Welcome Contributors!
 
-To contribute to this project, you can clone the Github repository and mount it as a volume 
-in the Docker container. This allow you to edit code on your host machine while testing changes inside
-the container environment.
-Update the Docker run command to mount your local repository(take `run_windows_docker.sh` as an example):
+To contribute to this project, you can clone the GitHub repository and mount your edited Python backend files into the Docker container (while keeping the prebuilt `web_ui/static` frontend bundle packaged in the image):
 ```shell
-IMAGE=cgra/neura-flow:latest
-CONTAINER=neuraflow
-XSOCK=/tmp/.X11-unix
-# for developer: mount the upstream repo to the container.
-# Please update the path to the actual path on your machine.
-MOUNT_PATH=/path/to/your/cloned/CGRA-Flow:/path/to/container
-sudo docker run \
-    -it \
-    --name=$CONTAINER \
-    -v $XSOCK:$XSOCK:rw \
-    -v $MOUNT_PATH \
-    -e DISPLAY=$DISPLAY \
-    $IMAGE \
-    /bin/bash
+docker run --rm -it \
+    --platform linux/amd64 \
+    -p 127.0.0.1:8080:8080 \
+    -v /path/to/your/cloned/CGRA-Flow/common:/WORK_REPO/CGRA-Flow/common \
+    -v /path/to/your/cloned/CGRA-Flow/web_ui/__init__.py:/WORK_REPO/CGRA-Flow/web_ui/__init__.py \
+    -v /path/to/your/cloned/CGRA-Flow/web_ui/portal_backend.py:/WORK_REPO/CGRA-Flow/web_ui/portal_backend.py \
+    -v /path/to/your/cloned/CGRA-Flow/web_ui/server.py:/WORK_REPO/CGRA-Flow/web_ui/server.py \
+    -v /path/to/your/cloned/CGRA-Flow/build/web_ui:/WORK_REPO/CGRA-Flow/build/web_ui \
+    ghcr.io/tancheng/cgra-flow:local-web-ui
 ```
 
 Citation

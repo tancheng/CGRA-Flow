@@ -4,7 +4,7 @@ set -euo pipefail
 # Build the `dataflow` (Neura) compiler submodule.
 #
 # Usage:
-#   LLVM_DIR_ROOT=/path/to/llvm-project ./scripts/build_dataflow.sh
+#   LLVM_DIR_ROOT=/path/to/llvm-project ./tools/build_dataflow.sh
 #
 # If LLVM was built with -DMLIR_ENABLE_BINDINGS_PYTHON=ON, this invokes
 # `dataflow/CMakeLists.txt` directly (including Python bindings). Otherwise,

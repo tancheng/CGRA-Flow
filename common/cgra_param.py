@@ -276,18 +276,4 @@ class CGRAParam:
                     link.srcTile.xbarDict[xbarPort2Type[link.srcPort]] = 0
 
     def updateSpmOutlinks(s):
-        if "spmOutlinksSwitches" not in s.widgets or "spmConfigPannel" not in s.widgets or s.dataSPM is None:
-            return
-        import customtkinter
-
-        spmOutlinksSwitches = s.widgets['spmOutlinksSwitches']
-        spmConfigPannel = s.widgets["spmConfigPannel"]
-        for switch in spmOutlinksSwitches:
-            switch.destroy()
-        spmOutlinksSwitches.clear()
-        for port in s.dataSPM.outLinks:
-            switch = customtkinter.CTkSwitch(spmConfigPannel, text=f"link {port}", command=s.switchDataSPMOutLinks)
-            if not s.dataSPM.outLinks[port].disabled:
-                switch.select()
-            switch.pack(pady=(5, 10))
-            spmOutlinksSwitches.insert(0, switch)
+        return

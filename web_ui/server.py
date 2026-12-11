@@ -17,6 +17,7 @@ from web_ui.portal_backend import PortalBackend
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 class CGRAFlowApp:
@@ -74,6 +75,10 @@ def make_handler(app: CGRAFlowApp, static_dir: Path = STATIC_DIR) -> type[BaseHT
 
         def do_GET(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
+            host_err = self._check_host()
+            if host_err:
+                self._send_json({"error": host_err}, status=HTTPStatus.FORBIDDEN)
+                return
             try:
                 if path == "/api/health":
                     self._send_json({"ok": True, "repo_root": str(app.repo_root)})
@@ -104,8 +109,50 @@ def make_handler(app: CGRAFlowApp, static_dir: Path = STATIC_DIR) -> type[BaseHT
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
+        def _check_host(self) -> Optional[str]:
+            # Reject non-loopback Host headers to block DNS rebinding; any port is allowed for Docker port remapping.
+            req_host = (self.headers.get("Host") or "").strip()
+            try:
+                host_name = (urlparse(f"http://{req_host}").hostname or "").lower()
+            except ValueError:
+                return "Malformed Host header."
+            if host_name not in LOOPBACK_HOSTS:
+                return f"Host '{req_host}' rejected; open the UI via localhost or 127.0.0.1."
+            return None
+
+        def _check_post_csrf(self) -> Optional[str]:
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return "Content-Type must be application/json."
+            origin = self.headers.get("Origin")
+            if origin:
+                try:
+                    parsed_origin = urlparse(origin)
+                    origin_scheme = (parsed_origin.scheme or "").lower()
+                    origin_hostname = (parsed_origin.hostname or "").lower()
+                    origin_port = parsed_origin.port or (80 if origin_scheme == "http" else None)
+                except ValueError:
+                    return "Malformed Origin header."
+                if origin_scheme != "http" or not origin_hostname or origin_port is None:
+                    return f"Cross-origin POST rejected (Origin '{origin}')."
+                req_host = (self.headers.get("Host") or "").strip()
+                if req_host:
+                    try:
+                        parsed_host = urlparse(f"http://{req_host}")
+                        host_name = (parsed_host.hostname or "").lower()
+                        host_port = parsed_host.port or 80
+                    except ValueError:
+                        return "Malformed Host header."
+                    if (origin_hostname, origin_port) != (host_name, host_port):
+                        return f"Cross-origin POST rejected (Origin '{origin}' != Host '{req_host}')."
+            return None
+
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
+            csrf_err = self._check_host() or self._check_post_csrf()
+            if csrf_err:
+                self._send_json({"error": csrf_err}, status=HTTPStatus.FORBIDDEN)
+                return
             try:
                 body = self._read_json()
                 if path == "/api/db/query":

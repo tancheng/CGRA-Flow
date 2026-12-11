@@ -19,9 +19,13 @@ RUN git clone --depth 1 --branch "${UI_REF}" "${UI_REPO}" . \
 
 FROM ghcr.io/tancheng/cgra-flow:pr118-demo
 
+COPY common /WORK_REPO/CGRA-Flow/common
 COPY web_ui /WORK_REPO/CGRA-Flow/web_ui
 COPY --from=ui-builder /ui/dist /WORK_REPO/CGRA-Flow/web_ui/static
 COPY test/test_web_ui.py /WORK_REPO/CGRA-Flow/test/test_web_ui.py
+COPY tools/rtl2layout.sh /WORK_REPO/CGRA-Flow/tools/rtl2layout.sh
+COPY tools/build_dataflow.sh /WORK_REPO/CGRA-Flow/tools/build_dataflow.sh
+RUN rm -rf /WORK_REPO/CGRA-Flow/Rtl2Layout.sh /WORK_REPO/CGRA-Flow/scripts
 
 EXPOSE 8080
 WORKDIR /WORK_REPO/CGRA-Flow

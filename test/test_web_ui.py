@@ -52,7 +52,20 @@ def test_portal_arch_converters_handle_disabled_tiles_and_config_mem():
                         {"x": 1, "y": 2, "disabled": True, "tileFunctionalUnits": {"add": True}},
                         {"x": 0, "y": 0, "disabled": False, "tileFunctionalUnits": {"add": True, "mul": True}},
                     ],
-                }
+                },
+                {
+                    "x": 1,
+                    "y": 0,
+                    "perCgraRows": 3,
+                    "perCgraColumns": 3,
+                    "configMemoryEntries": 24,
+                    "sramBanks": 8,
+                    "intraTopology": "Mesh",
+                    "PEs": [],
+                },
+            ],
+            "link_overrides": [
+                {"src_cgra_x": 0, "src_cgra_y": 0, "dst_cgra_x": 0, "dst_cgra_y": 0, "src_tile_x": 0, "src_tile_y": 0, "dst_tile_x": 1, "dst_tile_y": 0, "existence": False}
             ],
         }
     }
@@ -64,7 +77,10 @@ def test_portal_arch_converters_handle_disabled_tiles_and_config_mem():
     vcgra = portal_arch_to_vector_cgra_yaml(sample_arch)
     assert vcgra["multi_cgra_defaults"]["columns"] == 2
     assert vcgra["cgra_defaults"]["configMemSize"] == 24
+    assert vcgra["cgra_overrides"] == [{"cgra_x": 1, "cgra_y": 0, "rows": 3, "columns": 3}]
     assert any(ov["tile_x"] == 1 and ov["tile_y"] == 2 and ov["existence"] is False for ov in vcgra["tile_overrides"])
+    assert any(ov["tile_x"] == 0 and ov["tile_y"] == 0 and ov["fu_types"] == ["add", "mul"] for ov in vcgra["tile_overrides"])
+    assert len(vcgra["link_overrides"]) == 1
 
 
 def test_portal_backend_recovers_stale_jobs_and_serves_storage(tmp_path: Path):

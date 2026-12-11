@@ -222,10 +222,17 @@ def portal_arch_to_vector_cgra_yaml(arch_wrapper: dict[str, Any]) -> dict[str, A
         },
     }
 
+    cgra_overrides: list[dict[str, Any]] = []
     tile_overrides: list[dict[str, Any]] = []
     for cg in cgras:
         cx = int(cg.get("x", 0))
         cy = int(cg.get("y", 0))
+        cg_rows = int(cg.get("perCgraRows", rows))
+        cg_cols = int(cg.get("perCgraColumns", cols))
+        if cg_rows != rows or cg_cols != cols:
+            cgra_overrides.append(
+                {"cgra_x": cx, "cgra_y": cy, "rows": cg_rows, "columns": cg_cols}
+            )
         for pe in cg.get("PEs") or []:
             tx = int(pe.get("x", 0))
             ty = int(pe.get("y", 0))
@@ -233,8 +240,26 @@ def portal_arch_to_vector_cgra_yaml(arch_wrapper: dict[str, Any]) -> dict[str, A
                 tile_overrides.append(
                     {"cgra_x": cx, "cgra_y": cy, "tile_x": tx, "tile_y": ty, "existence": False}
                 )
+            elif isinstance(pe.get("tileFunctionalUnits"), dict):
+                fus = _extract_tile_fu_types(pe.get("tileFunctionalUnits"))
+                if set(fus) != set(fuTypeList):
+                    tile_overrides.append(
+                        {
+                            "cgra_x": cx,
+                            "cgra_y": cy,
+                            "tile_x": tx,
+                            "tile_y": ty,
+                            "fu_types": FlowList(fus),
+                            "existence": True,
+                        }
+                    )
+
+    if cgra_overrides:
+        data["cgra_overrides"] = cgra_overrides
     if tile_overrides:
         data["tile_overrides"] = tile_overrides
+    if isinstance(arch.get("link_overrides"), list) and arch["link_overrides"]:
+        data["link_overrides"] = list(arch["link_overrides"])
     return data
 
 

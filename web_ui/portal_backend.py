@@ -1,0 +1,1013 @@
+"""Local offline Supabase-compatible DB, storage, and 5-stage job executor.
+
+Powers the real CGRA-Flow Portal React/MUI frontend locally inside Docker or on
+a Linux/Mac workstation without Supabase, Vercel, or user accounts.
+
+Supported Portal job types:
+  - `mapping`             : Neura compiler (`mlir-neura-opt`) + DFG JSON + instructions JSON
+  - `verilog-generation`  : VectorCGRA PyMTL3 SystemVerilog translation
+  - `run_tests`           : VectorCGRA pytest verification suite
+  - `synthesis`           : CACTI SPM area/power + sv2v + mflowgen + Yosys tile area
+  - `layout`              : OpenROAD-flow-scripts RTL -> Layout (`final_all.webp`)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+import yaml
+
+from common.arch_yaml import FlowList, dump_yaml
+from common.constants import fuTypeList
+from common.neura_compiler import NeuraCompiler, NeuraCompilerError, NeuraToolchain
+from ui.runners import prepare_openroad_files, run_cacti_estimation
+
+# Maps Portal UI camelCase FU keys -> Neura / VectorCGRA canonical FU names.
+UI_FU_TO_NEURA: dict[str, list[str]] = {
+    "add": ["add"],
+    "mul": ["mul"],
+    "div": ["div"],
+    "shift": ["shift"],
+    "logic": ["logic"],
+    "fadd": ["fadd"],
+    "fmul": ["fmul"],
+    "fdiv": ["fdiv"],
+    "cmp": ["cmp"],
+    "sel": ["sel"],
+    "phi": ["phi"],
+    "loop_control": ["loop_control"],
+    "constant": ["constant"],
+    "mem": ["mem"],
+    "mem_indexed": ["mem_indexed"],
+    "return": ["return"],
+    "grant": ["grant"],
+    "alloca": ["alloca"],
+    "type_conv": ["type_conv"],
+    "vfmul": ["vfmul"],
+    "fadd_fadd": ["fadd_fadd"],
+    "fmul_fadd": ["fmul_fadd"],
+    # Portal UI aliases (logic/shift/cmp/sel have their own independent switches)
+    "alu": ["add"],
+    "fp": ["fadd", "fmul", "fdiv"],
+    "memory": ["mem", "mem_indexed", "alloca"],
+    "control": ["phi", "loop_control", "grant", "return"],
+    "const": ["constant"],
+}
+
+# Built-in benchmark name -> relative C/C++ source path inside CGRA-Flow repo.
+BENCHMARK_SOURCES: dict[str, list[str]] = {
+    "fir": [
+        "dataflow/test/benchmark/CGRA-Bench/kernels/fir/fir_int.cpp",
+        "fir.cpp",
+    ],
+    "bicg": [
+        "dataflow/test/benchmark/CGRA-Bench/kernels/bicg/bicg_int.c",
+        "dataflow/test/benchmark/CGRA-Bench/kernels/bicg/bicg.c",
+    ],
+    "histogram": [
+        "dataflow/test/benchmark/CGRA-Bench/kernels/histogram/histogram_int.cpp",
+    ],
+    "relu": [
+        "dataflow/test/benchmark/CGRA-Bench/kernels/relu/relu_int.cpp",
+    ],
+    "axpy": [
+        "dataflow/test/benchmark/axpy/axpy_int.cpp",
+        "dataflow/test/benchmark/Zeonica_Testbench/kernel/axpy/axpy_int.cpp",
+    ],
+    "fft": [
+        "dataflow/test/benchmark/CGRA-Bench/kernels/fft/fft_int.c",
+        "dataflow/test/benchmark/CGRA-Bench/kernels/fft/fft.c",
+    ],
+    "gemm": [
+        "dataflow/test/benchmark/CGRA-Bench/kernels/gemm/gemm_int.c",
+        "dataflow/test/benchmark/CGRA-Bench/kernels/gemm/gemm.c",
+    ],
+    "gemv": [
+        "dataflow/test/benchmark/gemv/gemv_int.cpp",
+        "dataflow/test/benchmark/Zeonica_Testbench/kernel/gemv/gemv_int.cpp",
+    ],
+    "spmv": [
+        "dataflow/test/benchmark/CGRA-Bench/kernels/spmv/spmv.c",
+    ],
+}
+
+CUSTOM_KERNEL_MAX_BYTES = 256 * 1024
+ALLOWED_CUSTOM_EXTS = {".c", ".cpp", ".cc", ".cxx", ".mlir"}
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _safe_id(raw: Any, fallback: str = "default") -> str:
+    text = str(raw or "").strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", text)
+    if not cleaned or cleaned in (".", "..") or ".." in cleaned:
+        return fallback
+    return cleaned
+
+
+def _get_project_arch(proj: dict[str, Any]) -> dict[str, Any]:
+    """Reads architecture JSON from `projects.data` (Portal canonical) with legacy fallback."""
+    val = proj.get("data")
+    if isinstance(val, dict) and val:
+        return val
+    legacy = proj.get("architecture")
+    if isinstance(legacy, dict) and legacy:
+        return legacy
+    return {}
+
+
+def _extract_tile_fu_types(tile_fus: Any) -> list[str]:
+    if not isinstance(tile_fus, dict):
+        return list(fuTypeList)
+    enabled: list[str] = []
+    seen: set[str] = set()
+    for k, v in tile_fus.items():
+        if not v:
+            continue
+        mapped = UI_FU_TO_NEURA.get(str(k).lower(), [str(k).lower()])
+        for fu in mapped:
+            if fu in fuTypeList and fu not in seen:
+                seen.add(fu)
+                enabled.append(fu)
+    return enabled
+
+
+def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = False) -> list[dict[str, Any]]:
+    """Derives disabled link_overrides from Portal `PEConnections` plus explicit `link_overrides`."""
+    overrides: list[dict[str, Any]] = []
+    pe_lookup: dict[str, tuple[int, int, int, int]] = {}
+    for cg in arch.get("CGRAs") or []:
+        cx = int(cg.get("x", 0))
+        cy = int(cg.get("y", 0))
+        for pe in cg.get("PEs") or []:
+            pid = pe.get("id")
+            if pid:
+                pe_lookup[str(pid)] = (cx, cy, int(pe.get("x", 0)), int(pe.get("y", 0)))
+
+    for conn in arch.get("PEConnections") or []:
+        if not isinstance(conn, dict):
+            continue
+        is_disabled = conn.get("disabled") is True or conn.get("enabled") is False
+        if not is_disabled:
+            continue
+        src_id = (conn.get("from") or {}).get("peId")
+        dst_id = (conn.get("to") or {}).get("peId")
+        src = pe_lookup.get(str(src_id)) if src_id else None
+        dst = pe_lookup.get(str(dst_id)) if dst_id else None
+        if not src or not dst:
+            continue
+        if single_cgra_only and not (src[0] == 0 and src[1] == 0 and dst[0] == 0 and dst[1] == 0):
+            continue
+        overrides.append(
+            {
+                "src_cgra_x": src[0],
+                "src_cgra_y": src[1],
+                "dst_cgra_x": dst[0],
+                "dst_cgra_y": dst[1],
+                "src_tile_x": src[2],
+                "src_tile_y": src[3],
+                "dst_tile_x": dst[2],
+                "dst_tile_y": dst[3],
+                "existence": False,
+            }
+        )
+
+    for ov in arch.get("link_overrides") or []:
+        if isinstance(ov, dict):
+            overrides.append(dict(ov))
+    return overrides
+
+
+def portal_arch_to_neura_yaml(arch_wrapper: dict[str, Any]) -> dict[str, Any]:
+    """Converts Portal UI `architecture` JSON to Neura `architecture.yaml` dict."""
+    arch = arch_wrapper.get("architecture", arch_wrapper) if isinstance(arch_wrapper, dict) else {}
+    cgras = arch.get("CGRAs") or []
+    first_cgra = cgras[0] if cgras else {}
+
+    rows = int(first_cgra.get("perCgraRows", 4))
+    cols = int(first_cgra.get("perCgraColumns", 4))
+    ctrl_mem = max(int(first_cgra.get("configMemoryEntries", 16)), 1)
+    topo = str(first_cgra.get("intraTopology", arch.get("interTopology", "mesh"))).lower()
+    if topo not in ("mesh", "ring", "king_mesh"):
+        topo = "mesh"
+
+    data: dict[str, Any] = {
+        "architecture": {"name": str(arch.get("name", "NeuraMultiCgra")), "version": "1.0"},
+        "multi_cgra_defaults": {"base_topology": topo, "rows": 1, "columns": 1},
+        "per_cgra_defaults": {
+            "rows": rows,
+            "columns": cols,
+            "ctrl_mem_items": ctrl_mem,
+            "base_topology": topo,
+        },
+        "tile_defaults": {
+            "num_registers": 32,
+            "fu_types": FlowList(list(fuTypeList)),
+        },
+        "link_defaults": {"latency": 1, "bandwidth": int(arch.get("dataBitwidth", 32))},
+    }
+
+    tile_overrides: list[dict[str, Any]] = []
+    for pe in first_cgra.get("PEs") or []:
+        tx = int(pe.get("x", 0))
+        ty = int(pe.get("y", 0))
+        if pe.get("disabled"):
+            tile_overrides.append(
+                {"cgra_x": 0, "cgra_y": 0, "tile_x": tx, "tile_y": ty, "existence": False}
+            )
+        elif isinstance(pe.get("tileFunctionalUnits"), dict):
+            fus = _extract_tile_fu_types(pe.get("tileFunctionalUnits"))
+            if set(fus) != set(fuTypeList):
+                tile_overrides.append(
+                    {
+                        "cgra_x": 0,
+                        "cgra_y": 0,
+                        "tile_x": tx,
+                        "tile_y": ty,
+                        "fu_types": FlowList(fus),
+                        "num_registers": 32,
+                        "existence": True,
+                    }
+                )
+    if tile_overrides:
+        data["tile_overrides"] = tile_overrides
+    link_overrides = _extract_link_overrides(arch, single_cgra_only=True)
+    if link_overrides:
+        data["link_overrides"] = link_overrides
+    return data
+
+
+def portal_arch_to_vector_cgra_yaml(arch_wrapper: dict[str, Any]) -> dict[str, Any]:
+    """Converts Portal UI `architecture` JSON to VectorCGRA `arch.yaml` dict."""
+    arch = arch_wrapper.get("architecture", arch_wrapper) if isinstance(arch_wrapper, dict) else {}
+    cgras = arch.get("CGRAs") or []
+    first_cgra = cgras[0] if cgras else {}
+
+    mc_rows = int(arch.get("multiCgraRows", 1))
+    mc_cols = int(arch.get("multiCgraColumns", 1))
+    rows = int(first_cgra.get("perCgraRows", 4))
+    cols = int(first_cgra.get("perCgraColumns", 4))
+    cfg_mem = max(int(first_cgra.get("configMemoryEntries", 16)), 1)
+    sram_banks = max(int(first_cgra.get("sramBanks", 4)), 1)
+    topo = str(arch.get("interTopology", "mesh")).lower()
+    if topo not in ("mesh", "ring", "king_mesh"):
+        topo = "mesh"
+
+    data: dict[str, Any] = {
+        "architecture": {"name": str(arch.get("name", "NeuraMultiCgra")), "version": "1.0"},
+        "multi_cgra_defaults": {
+            "base_topology": topo,
+            "rows": mc_rows,
+            "columns": mc_cols,
+            "memory": {
+                "capacity": int(arch.get("totalSramKb", 256)),
+                "data bitwidth": int(arch.get("dataBitwidth", 32)),
+                "vector lanes": int(arch.get("vectorLanes", 1)),
+            },
+        },
+        "cgra_defaults": {
+            "rows": rows,
+            "columns": cols,
+            "configMemSize": cfg_mem,
+            "per bank sram": sram_banks,
+        },
+        "tile_defaults": {
+            "num_registers": 16,
+            "fu_types": FlowList(list(fuTypeList)),
+        },
+    }
+
+    cgra_overrides: list[dict[str, Any]] = []
+    tile_overrides: list[dict[str, Any]] = []
+    for cg in cgras:
+        cx = int(cg.get("x", 0))
+        cy = int(cg.get("y", 0))
+        cg_rows = int(cg.get("perCgraRows", rows))
+        cg_cols = int(cg.get("perCgraColumns", cols))
+        if cg_rows != rows or cg_cols != cols:
+            cgra_overrides.append(
+                {"cgra_x": cx, "cgra_y": cy, "rows": cg_rows, "columns": cg_cols}
+            )
+        for pe in cg.get("PEs") or []:
+            tx = int(pe.get("x", 0))
+            ty = int(pe.get("y", 0))
+            if pe.get("disabled"):
+                tile_overrides.append(
+                    {"cgra_x": cx, "cgra_y": cy, "tile_x": tx, "tile_y": ty, "existence": False}
+                )
+            elif isinstance(pe.get("tileFunctionalUnits"), dict):
+                fus = _extract_tile_fu_types(pe.get("tileFunctionalUnits"))
+                if set(fus) != set(fuTypeList):
+                    tile_overrides.append(
+                        {
+                            "cgra_x": cx,
+                            "cgra_y": cy,
+                            "tile_x": tx,
+                            "tile_y": ty,
+                            "fu_types": FlowList(fus),
+                            "existence": True,
+                        }
+                    )
+
+    if cgra_overrides:
+        data["cgra_overrides"] = cgra_overrides
+    if tile_overrides:
+        data["tile_overrides"] = tile_overrides
+    link_overrides = _extract_link_overrides(arch, single_cgra_only=False)
+    if link_overrides:
+        data["link_overrides"] = link_overrides
+    return data
+
+
+def _default_portal_project() -> dict[str, Any]:
+    """Creates the initial local project so `/` opens directly into the Workspace."""
+    now = _iso_now()
+    return {
+        "id": "local-default",
+        "user_id": "local-user",
+        "name": "Local CGRA-Flow Project",
+        "data": None,  # Workspace.jsx automatically populates defaultAppData when null
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
+class PortalBackend:
+    """Local offline database, artifact storage, and 5-stage job executor."""
+
+    def __init__(self, repo_root: Path):
+        self.repo_root = Path(repo_root).resolve()
+        self.work_root = self.repo_root / "build" / "web_ui"
+        self.storage_root = self.work_root / "storage"
+        self.db_path = self.work_root / "db.json"
+        self.storage_root.mkdir(parents=True, exist_ok=True)
+
+        self._lock = threading.RLock()
+        self._db: dict[str, list[dict[str, Any]]] = self._load_db()
+
+    def _load_db(self) -> dict[str, list[dict[str, Any]]]:
+        if self.db_path.is_file():
+            try:
+                data = json.loads(self.db_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and "projects" in data and "jobs" in data:
+                    if not any(p.get("id") == "local-default" for p in data["projects"]):
+                        data["projects"].insert(0, _default_portal_project())
+                    recovered = False
+                    now = _iso_now()
+                    for job in data["jobs"]:
+                        if job.get("status") in ("queued", "running"):
+                            job["status"] = "failed"
+                            job["error_message"] = "Interrupted by server restart."
+                            job["completed_at"] = now
+                            job["updated_at"] = now
+                            recovered = True
+                    if recovered:
+                        self._save_db_unlocked(data)
+                    return data
+            except Exception:
+                pass
+        db = {"projects": [_default_portal_project()], "jobs": []}
+        self._save_db_unlocked(db)
+        return db
+
+    def _save_db_unlocked(self, db: Optional[dict[str, list[dict[str, Any]]]] = None) -> None:
+        target = db if db is not None else self._db
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.db_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(target, indent=2), encoding="utf-8")
+        os.replace(tmp_path, self.db_path)
+
+    def _match_filters(self, row: dict[str, Any], filters: list[dict[str, Any]]) -> bool:
+        for f in filters:
+            op = f.get("op")
+            col = f.get("col")
+            val = f.get("val")
+            cur = row.get(col)
+            if op == "eq" and str(cur) != str(val):
+                return False
+            if op == "in" and isinstance(val, list) and cur not in val:
+                return False
+        return True
+
+    def query(self, req: dict[str, Any]) -> Any:
+        """Executes a Supabase-compatible query against local JSON tables."""
+        table = str(req.get("table", ""))
+        op = str(req.get("op", "select"))
+        payload = req.get("payload")
+        filters = req.get("filters") or []
+        order_by = req.get("orderBy")
+        limit = req.get("limit")
+        single = bool(req.get("single"))
+        maybe_single = bool(req.get("maybeSingle"))
+
+        if table not in ("projects", "jobs"):
+            raise ValueError(f"Unknown table: {table}")
+
+        spawn_job_ids: list[str] = []
+        with self._lock:
+            rows = self._db[table]
+
+            if op == "select":
+                matched = [dict(r) for r in rows if self._match_filters(r, filters)]
+                if order_by and order_by.get("col"):
+                    col = order_by["col"]
+                    asc = bool(order_by.get("ascending", True))
+                    matched.sort(key=lambda r: str(r.get(col) or ""), reverse=not asc)
+                if isinstance(limit, int) and limit >= 0:
+                    matched = matched[:limit]
+                if single:
+                    if not matched:
+                        raise ValueError(f"Row not found in {table}")
+                    return matched[0]
+                if maybe_single:
+                    return matched[0] if matched else None
+                return matched
+
+            if op == "insert":
+                now = _iso_now()
+                raw_items = payload if isinstance(payload, list) else [payload or {}]
+                inserted: list[dict[str, Any]] = []
+                for raw_item in raw_items:
+                    item = dict(raw_item or {})
+                    raw_id = item.get("id")
+                    item["id"] = _safe_id(raw_id, str(uuid.uuid4())) if raw_id else str(uuid.uuid4())
+                    item.setdefault("user_id", "local-user")
+                    item.setdefault("created_at", now)
+                    item.setdefault("updated_at", now)
+                    if table == "jobs":
+                        item.setdefault("status", "queued")
+                        item.setdefault("info", {})
+                        item.setdefault("error_message", None)
+                        spawn_job_ids.append(item["id"])
+                    rows.append(item)
+                    inserted.append(dict(item))
+                self._save_db_unlocked()
+                if single or maybe_single:
+                    res: Any = inserted[0] if inserted else None
+                else:
+                    res = inserted if isinstance(payload, list) else inserted[0]
+            elif op == "update":
+                now = _iso_now()
+                updated: list[dict[str, Any]] = []
+                for r in rows:
+                    if self._match_filters(r, filters):
+                        r.update(payload or {})
+                        r["updated_at"] = now
+                        updated.append(dict(r))
+                self._save_db_unlocked()
+                res = updated[0] if (single or maybe_single) and updated else updated
+            elif op == "delete":
+                kept = [r for r in rows if not self._match_filters(r, filters)]
+                self._db[table] = kept
+                self._save_db_unlocked()
+                res = []
+            else:
+                raise ValueError(f"Unsupported op: {op}")
+
+        for jid in spawn_job_ids:
+            threading.Thread(target=self._execute_job, args=(jid,), daemon=True).start()
+        return res
+
+    def _update_job(
+        self,
+        job_id: str,
+        *,
+        status: Optional[str] = None,
+        info: Optional[dict[str, Any]] = None,
+        error_message: Optional[str] = None,
+    ) -> None:
+        with self._lock:
+            for j in self._db["jobs"]:
+                if j["id"] == job_id:
+                    if status is not None:
+                        j["status"] = status
+                        if status == "running" and not j.get("started_at"):
+                            j["started_at"] = _iso_now()
+                        if status in ("success", "failed", "cancelled"):
+                            j["completed_at"] = _iso_now()
+                    if info is not None:
+                        j["info"] = info
+                    if error_message is not None:
+                        j["error_message"] = error_message
+                    j["updated_at"] = _iso_now()
+                    self._save_db_unlocked()
+                    return
+
+    def _get_job_and_project(self, job_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        with self._lock:
+            job = next((dict(j) for j in self._db["jobs"] if j["id"] == job_id), None)
+            if not job:
+                raise ValueError(f"Job not found: {job_id}")
+            proj = next(
+                (dict(p) for p in self._db["projects"] if p["id"] == job.get("project_id")),
+                _default_portal_project(),
+            )
+            return job, proj
+
+    def _store_artifact(self, bucket: str, rel_path: str, content: bytes) -> str:
+        dst = (self.storage_root / bucket / rel_path).resolve()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(content)
+        return f"/api/storage/{bucket}/{rel_path}"
+
+    def resolve_storage_file(self, bucket: str, rel_path: str) -> Optional[Path]:
+        target = (self.storage_root / bucket / rel_path).resolve()
+        if not str(target).startswith(str(self.storage_root.resolve())):
+            return None
+        return target if target.is_file() else None
+
+    def _execute_job(self, job_id: str) -> None:
+        try:
+            job, proj = self._get_job_and_project(job_id)
+            jtype = str(job.get("type", ""))
+            self._update_job(job_id, status="running")
+
+            if jtype == "mapping":
+                self._run_mapping(job, proj)
+            elif jtype == "verilog-generation":
+                self._run_verilog_generation(job, proj)
+            elif jtype == "run_tests":
+                self._run_tests(job)
+            elif jtype == "synthesis":
+                self._run_synthesis(job, proj)
+            elif jtype == "layout":
+                self._run_layout(job)
+            else:
+                raise ValueError(f"Unsupported job type: {jtype}")
+        except Exception as exc:
+            self._update_job(job_id, status="failed", error_message=str(exc))
+
+    def _find_benchmark_source(self, bench: str) -> Path:
+        for rel in BENCHMARK_SOURCES.get(bench, []):
+            p = self.repo_root / rel
+            if p.is_file():
+                return p
+        # Fallback: search dataflow/test/benchmark and CGRA-Benchmark
+        for root_dir in (self.repo_root / "dataflow" / "test" / "benchmark", self.repo_root / "CGRA-Benchmark"):
+            if root_dir.is_dir():
+                for candidate in root_dir.rglob(f"*{bench}*.cpp"):
+                    return candidate
+        raise FileNotFoundError(f"Benchmark source not found for '{bench}'")
+
+    def _prepare_custom_kernel(
+        self,
+        custom_kernel: dict[str, Any],
+        bdir: Path,
+        compiler: NeuraCompiler,
+    ) -> tuple[Path, str]:
+        filename = Path(str(custom_kernel.get("filename") or "custom.cpp")).name
+        content = custom_kernel.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise NeuraCompilerError("Uploaded custom kernel file is empty.")
+        if len(content.encode("utf-8")) > CUSTOM_KERNEL_MAX_BYTES:
+            raise NeuraCompilerError(f"Uploaded custom kernel exceeds {CUSTOM_KERNEL_MAX_BYTES // 1024}KB limit.")
+        ext = Path(filename).suffix.lower()
+        if ext not in ALLOWED_CUSTOM_EXTS:
+            raise NeuraCompilerError(f"Unsupported file type '{ext}'. Allowed: {', '.join(sorted(ALLOWED_CUSTOM_EXTS))}")
+
+        src_path = bdir / filename
+        src_path.write_text(content, encoding="utf-8")
+        if ext == ".mlir":
+            return src_path, Path(filename).stem
+        compiled = compiler.compile_source(src_path, bdir)
+        if not compiled.kernels:
+            raise NeuraCompilerError(f"No kernel function found in {filename}")
+        kname = compiled.kernels[0]
+        mlir_path = compiler.extract_kernel_to_mlir(compiled.ir_path, kname, bdir)
+        return mlir_path, kname
+
+    def _run_mapping(self, job: dict[str, Any], proj: dict[str, Any]) -> None:
+        job_id = _safe_id(job["id"], "job")
+        t_start = time.time()
+        jinfo = job.get("info") or {}
+        raw_benches = jinfo.get("benchmarks") or ["fir"]
+        bench_list = list(raw_benches.keys()) if isinstance(raw_benches, dict) else list(raw_benches)
+        custom_kernel = jinfo.get("custom_kernel") if isinstance(jinfo.get("custom_kernel"), dict) else None
+
+        job_dir = self.work_root / "jobs" / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        arch_dict = portal_arch_to_neura_yaml(_get_project_arch(proj))
+        arch_yaml_path = job_dir / "architecture.yaml"
+        dump_yaml(arch_dict, arch_yaml_path)
+
+        compiler = NeuraCompiler(NeuraToolchain.discover(repo_root=self.repo_root))
+        dot_bin = shutil.which("dot")
+        results_by_bench: dict[str, Any] = {}
+        ok_count = 0
+        fail_count = 0
+
+        for bench in bench_list:
+            bt0 = time.time()
+            safe_bench = _safe_id(bench, "bench")
+            bdir = job_dir / "benchmarks" / safe_bench
+            bdir.mkdir(parents=True, exist_ok=True)
+            try:
+                if custom_kernel and (bench == custom_kernel.get("name") or len(bench_list) == 1):
+                    mlir_path, kernel_name = self._prepare_custom_kernel(custom_kernel, bdir, compiler)
+                else:
+                    src = self._find_benchmark_source(bench)
+                    compiled = compiler.compile_source(src, bdir)
+                    if not compiled.kernels:
+                        raise NeuraCompilerError(f"No kernel found in {src.name}")
+                    kernel_name = compiled.kernels[0]
+                    mlir_path = compiler.extract_kernel_to_mlir(compiled.ir_path, kernel_name, bdir)
+                res = compiler.map_kernel(
+                    mlir_path,
+                    arch_yaml_path,
+                    bdir,
+                    kernel_name=kernel_name,
+                    strategy="heuristic",
+                    render_dfg_png=False,
+                )
+                if not res.success:
+                    raise NeuraCompilerError(res.error_message or "Mapping failed")
+
+                graph_files: list[dict[str, Any]] = []
+                if res.dfg_dot_path and res.dfg_dot_path.is_file() and dot_bin:
+                    p = subprocess.run([dot_bin, "-Tjson", str(res.dfg_dot_path)], capture_output=True, text=True, check=False)
+                    if p.returncode == 0 and p.stdout.strip():
+                        url = self._store_artifact(
+                            "job-artifacts",
+                            f"{job_id}/{bench}/tmp-generated-dfg.json",
+                            p.stdout.encode("utf-8"),
+                        )
+                        graph_files.append({"file": "tmp-generated-dfg.json", "publicUrl": url})
+
+                instruction_file = None
+                if res.instructions_yaml_path and res.instructions_yaml_path.is_file():
+                    raw_yaml = yaml.safe_load(res.instructions_yaml_path.read_text(encoding="utf-8", errors="replace"))
+                    inst_url = self._store_artifact(
+                        "job-artifacts",
+                        f"{job_id}/{bench}/tmp-generated-instructions.json",
+                        json.dumps(raw_yaml, indent=2).encode("utf-8"),
+                    )
+                    instruction_file = {"file": "tmp-generated-instructions.json", "publicUrl": inst_url}
+
+                results_by_bench[bench] = {
+                    "status": "success",
+                    "execution_time_ms": int((time.time() - bt0) * 1000),
+                    "test_passed": True,
+                    "compiled_ii": int(res.compiled_ii),
+                    "rec_mii": int(res.rec_mii),
+                    "res_mii": int(res.res_mii),
+                    "graph_files": graph_files,
+                    "instruction_file": instruction_file,
+                }
+                ok_count += 1
+            except Exception as exc:
+                results_by_bench[bench] = {
+                    "status": "failed",
+                    "execution_time_ms": int((time.time() - bt0) * 1000),
+                    "error": str(exc),
+                }
+                fail_count += 1
+
+        info = {
+            "execution_time_ms": int((time.time() - t_start) * 1000),
+            "benchmarks": results_by_bench,
+            "summary": {"total": len(bench_list), "success": ok_count, "failed": fail_count},
+        }
+        status = "success" if ok_count > 0 else "failed"
+        err = None if status == "success" else "; ".join(
+            f"{k}: {v.get('error', 'failed')}" for k, v in results_by_bench.items() if v.get("status") == "failed"
+        )
+        self._update_job(job_id, status=status, info=info, error_message=err)
+
+    def _project_verilog_dir(self, project_id: Any) -> Path:
+        return self.work_root / "verilog" / _safe_id(project_id, "local-default")
+
+    def _run_verilog_generation(self, job: dict[str, Any], proj: dict[str, Any]) -> None:
+        job_id = _safe_id(job["id"], "job")
+        verilog_dir = self._project_verilog_dir(proj.get("id"))
+        if verilog_dir.exists():
+            shutil.rmtree(verilog_dir)
+        verilog_dir.mkdir(parents=True, exist_ok=True)
+
+        arch_dict = portal_arch_to_vector_cgra_yaml(_get_project_arch(proj))
+        arch_path = verilog_dir / "arch.yaml"
+        dump_yaml(arch_dict, arch_path)
+
+        mc_def = arch_dict.get("multi_cgra_defaults") or {}
+        mc_rows = int(mc_def.get("rows", 1))
+        mc_cols = int(mc_def.get("columns", 1))
+        num_cgras = mc_rows * mc_cols
+        if num_cgras > 1 and (mc_rows < 2 or mc_cols < 2):
+            raise ValueError(
+                f"VectorCGRA MeshNetworkRTL requires both Multi-CGRA rows >= 2 and columns >= 2 "
+                f"(current design is {mc_rows}x{mc_cols}; PyOCN does not support 1D meshes). "
+                "Please use 1x1 or at least 2x2."
+            )
+
+        helper = f"""
+import os, sys
+sys.path.insert(0, {str(self.repo_root)!r})
+from pymtl3 import mk_bits, clog2
+from pymtl3.passes.backends.verilog import VerilogPlaceholderPass, VerilogTranslationPass
+from VectorCGRA.multi_cgra.test import MeshMultiCgraTemplateRTL_test
+from VectorCGRA.cgra.test import CgraTemplateRTL_test
+
+def _translate_only_config(model, cmdline_opts, duts=None):
+    for name in (duts if duts else ['dut']):
+        sub = getattr(model, name, None)
+        if sub is not None:
+            sub.set_metadata(VerilogTranslationPass.enable, True)
+    model.apply(VerilogPlaceholderPass())
+    model.apply(VerilogTranslationPass())
+    return model
+
+def _noop_run_sim(test_harness, max_cycles=200):
+    print("Translation-only SVerilog generation completed.")
+
+MeshMultiCgraTemplateRTL_test.config_model_with_cmdline_opts = _translate_only_config
+MeshMultiCgraTemplateRTL_test.run_sim = _noop_run_sim
+CgraTemplateRTL_test.config_model_with_cmdline_opts = _translate_only_config
+CgraTemplateRTL_test.run_sim = _noop_run_sim
+
+opts = {{
+    'test_verilog': '',
+    'test_yosys_verilog': '',
+    'dump_textwave': False,
+    'dump_vcd': False,
+    'dump_vtb': False,
+    'max_cycles': None,
+}}
+# 1) Always generate single-CGRA CgraTemplateRTL (needed by Synthesis & OpenROAD Layout)
+MeshMultiCgraTemplateRTL_test.test_simplified_multi_cgra(opts, {str(arch_path)!r})
+
+# 2) For any Multi-CGRA (>= 2 CGRAs, including 1x2, 2x1, 2x2, hetero) and any configMemSize,
+#    translate MeshMultiCgraTemplateRTL directly without hardcoded 2x2 test packets or fixed 4-bit CtrlAddrType.
+if {num_cgras} >= 2:
+    from VectorCGRA.multi_cgra.arch_parser.ArchParser import ArchParser
+    from VectorCGRA.multi_cgra.MeshMultiCgraTemplateRTL import MeshMultiCgraTemplateRTL
+    from VectorCGRA.fu.flexible.FlexibleFuRTL import FlexibleFuRTL
+    from VectorCGRA.fu.single.AdderRTL import AdderRTL
+    from VectorCGRA.fu.single.MulRTL import MulRTL
+    from VectorCGRA.fu.single.LogicRTL import LogicRTL
+    from VectorCGRA.fu.single.ShifterRTL import ShifterRTL
+    from VectorCGRA.fu.single.PhiRTL import PhiRTL
+    from VectorCGRA.fu.single.CompRTL import CompRTL
+    from VectorCGRA.fu.single.GrantRTL import GrantRTL
+    from VectorCGRA.fu.single.MemUnitRTL import MemUnitRTL
+    from VectorCGRA.fu.single.SelRTL import SelRTL
+    from VectorCGRA.fu.single.RetRTL import RetRTL
+    from VectorCGRA.fu.triple.ThreeMulAdderShifterRTL import ThreeMulAdderShifterRTL
+    from VectorCGRA.fu.double.SeqMulAdderRTL import SeqMulAdderRTL
+    from VectorCGRA.fu.vector.VectorMulComboRTL import VectorMulComboRTL
+    from VectorCGRA.fu.vector.VectorAdderComboRTL import VectorAdderComboRTL
+    from VectorCGRA.lib.messages import mk_data, mk_ctrl, mk_cgra_payload, mk_intra_cgra_pkt
+
+    arch_parser = ArchParser({str(arch_path)!r})
+    mc = arch_parser.parse_multi_cgra_param()
+    cgras_flat = [c for row in mc.cgras for c in row]
+    n_cgras = mc.rows * mc.cols
+    largest = max(cgras_flat, key=lambda c: c.rows * c.columns)
+    num_tiles = largest.rows * largest.columns
+    ctrl_mem_size = max(max(int(c.configMemSize) for c in cgras_flat), 2)
+    num_banks_per_cgra = 2
+    data_mem_size_per_bank = 32
+    data_mem_size_global = data_mem_size_per_bank * num_banks_per_cgra * n_cgras
+    per_cgra_data_size = data_mem_size_global // n_cgras
+    controller2addr_map = {{i: [i * per_cgra_data_size, (i + 1) * per_cgra_data_size - 1] for i in range(n_cgras)}}
+
+    DataType = mk_data(32, 1)
+    DataAddrType = mk_bits(clog2(data_mem_size_global))
+    CtrlType = mk_ctrl(4, 2, 8, 8, 16)
+    CtrlAddrType = mk_bits(clog2(ctrl_mem_size))
+    CgraPayloadType = mk_cgra_payload(DataType, DataAddrType, CtrlType, CtrlAddrType)
+    IntraCgraPktType = mk_intra_cgra_pkt(mc.cols, mc.rows, num_tiles, CgraPayloadType)
+    FuList = [AdderRTL, MulRTL, LogicRTL, ShifterRTL, PhiRTL, CompRTL, GrantRTL, MemUnitRTL, SelRTL, RetRTL, SeqMulAdderRTL, VectorMulComboRTL, VectorAdderComboRTL]
+
+    id2validTiles = {{i: c.getValidTiles() for i, c in enumerate(cgras_flat)}}
+    id2validLinks = {{i: c.getValidLinks() for i, c in enumerate(cgras_flat)}}
+    id2dataSPM = {{i: c.dataSPM for i, c in enumerate(cgras_flat)}}
+    id2ctrlMemSize_map = {{i: c.configMemSize for i, c in enumerate(cgras_flat)}}
+    id2cgraSize_map = {{i: [c.rows, c.columns] for i, c in enumerate(cgras_flat)}}
+
+    th = MeshMultiCgraTemplateRTL_test.TestHarness(
+        MeshMultiCgraTemplateRTL, FlexibleFuRTL, FuList, IntraCgraPktType,
+        mc.rows, mc.cols, ctrl_mem_size, data_mem_size_global,
+        data_mem_size_per_bank, num_banks_per_cgra, 16,
+        [], [], 1, 1,
+        id2ctrlMemSize_map, id2cgraSize_map,
+        id2validTiles, id2validLinks, id2dataSPM,
+        True, controller2addr_map, [], lambda a, b: True,
+    )
+    th.elaborate()
+    _translate_only_config(th, opts, duts=['dut'])
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", helper],
+            cwd=str(verilog_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr[-1500:] or proc.stdout[-1500:] or "SVerilog generation failed")
+
+        cgra_v_files = sorted(verilog_dir.glob("CgraTemplateRTL__*.v"))
+        if cgra_v_files:
+            shutil.copy2(cgra_v_files[0], verilog_dir / "design.v")
+
+        verilog_files: list[dict[str, Any]] = []
+        multi_v_files = sorted(verilog_dir.glob("MeshMultiCgraTemplateRTL__*.v"))
+        candidates = (multi_v_files + cgra_v_files) or sorted(verilog_dir.glob("*.v"))
+        for vf in candidates[:2]:
+            url = self._store_artifact("verilog-files", f"{job_id}/{vf.name}", vf.read_bytes())
+            verilog_files.append({"name": vf.name, "publicUrl": url})
+
+        self._update_job(
+            job_id,
+            status="success",
+            info={"verilog_files": verilog_files, "stdout": proc.stdout[-4000:]},
+        )
+
+    def _run_tests(self, job: dict[str, Any]) -> None:
+        job_id = job["id"]
+        pytest_bin = shutil.which("pytest") or str(Path(sys.executable).parent / "pytest")
+        test_targets = [
+            ("CGRA Param Unit Tests", [pytest_bin, "test/test_cgra_param.py", "-v", "--tb=short"]),
+            ("Arch YAML Bridge Tests", [pytest_bin, "test/test_arch_yaml.py", "-v", "--tb=short"]),
+            ("Neura Compiler Tests", [pytest_bin, "test/test_neura_compiler.py", "-v", "--tb=short"]),
+            ("VectorCGRA Multi-CGRA RTL", [pytest_bin, "VectorCGRA/multi_cgra/test/MeshMultiCgraTemplateRTL_test.py", "-v", "--tb=short"]),
+        ]
+        cases = [{"name": name, "status": "pending", "output": ""} for name, _ in test_targets]
+        self._update_job(job_id, status="running", info={"cases": cases, "total": len(cases), "completed": 0})
+
+        completed = 0
+        any_failed = False
+        for idx, (name, cmd) in enumerate(test_targets):
+            cases[idx]["status"] = "running"
+            self._update_job(job_id, status="running", info={"cases": list(cases), "total": len(cases), "completed": completed})
+            proc = subprocess.run(cmd, cwd=str(self.repo_root), capture_output=True, text=True, check=False)
+            passed = proc.returncode == 0
+            cases[idx]["status"] = "passed" if passed else "failed"
+            cases[idx]["output"] = (proc.stdout + "\n" + proc.stderr)[-4000:]
+            if not passed:
+                any_failed = True
+            completed += 1
+            self._update_job(job_id, status="running", info={"cases": list(cases), "total": len(cases), "completed": completed})
+
+        self._update_job(
+            job_id,
+            status="failed" if any_failed else "success",
+            info={"cases": cases, "total": len(cases), "completed": completed},
+            error_message="One or more test suites failed." if any_failed else None,
+        )
+
+    def _run_synthesis(self, job: dict[str, Any], proj: dict[str, Any]) -> None:
+        job_id = job["id"]
+        t0 = time.time()
+        arch_wrapper = _get_project_arch(proj)
+        arch = arch_wrapper.get("architecture", arch_wrapper) if isinstance(arch_wrapper, dict) else {}
+        cgras = arch.get("CGRAs") or [{}]
+        first = cgras[0]
+        spm_kb = max(int(first.get("sramBanks", 4)), 1)
+        rows = max(int(first.get("perCgraRows", 4)), 1)
+
+        verilog_dir = self._project_verilog_dir(proj.get("id"))
+        design_v = verilog_dir / "design.v"
+        if not design_v.is_file():
+            raise FileNotFoundError(
+                "No generated SVerilog found for this project. Run 'Generate SVerilog' first."
+            )
+
+        self._update_job(job_id, status="running", info={"progress": 15, "stage": "cacti"})
+        cacti = run_cacti_estimation(self.repo_root, spm_size_kb=spm_kb, read_ports=rows, write_ports=rows)
+        spm_power = round(cacti.spm_power_mw, 4) if cacti else None
+        spm_area = round(cacti.spm_area_mm2, 6) if cacti else None
+
+        self._update_job(job_id, status="running", info={"progress": 40, "stage": "sv2v", "timeCost": round(time.time() - t0, 1)})
+        sv2v_bin = self.repo_root / "tools" / "sv2v" / "bin" / "sv2v"
+        if not sv2v_bin.is_file():
+            raise FileNotFoundError(f"sv2v binary not found at {sv2v_bin}")
+        sv2v_out = verilog_dir / "design_sv2v.v"
+        p = subprocess.run([str(sv2v_bin), str(design_v)], capture_output=True, text=True, check=False)
+        if p.returncode != 0 or not p.stdout.strip():
+            raise RuntimeError(f"sv2v conversion failed (rc={p.returncode}): {(p.stderr or p.stdout)[-1500:]}")
+        sv2v_out.write_text(re.sub(r"CgraTemplateRTL__.*", "CgraTemplateRTL (", p.stdout), encoding="utf-8")
+
+        mflowgen_rtl = self.repo_root / "tools" / "mflowgen" / "designs" / "cgra" / "rtl" / "outputs" / "design.v"
+        if not mflowgen_rtl.parent.is_dir():
+            raise FileNotFoundError(f"mflowgen CGRA design directory not found: {mflowgen_rtl.parent}")
+
+        self._update_job(job_id, status="running", info={"progress": 65, "stage": "mflowgen+yosys", "timeCost": round(time.time() - t0, 1)})
+        shutil.copy2(sv2v_out, mflowgen_rtl)
+        mf_build = self.repo_root / "tools" / "mflowgen" / "build"
+        if mf_build.exists():
+            shutil.rmtree(mf_build)
+        mf_build.mkdir(parents=True, exist_ok=True)
+        mf_bin = shutil.which("mflowgen") or str(Path(sys.executable).parent / "mflowgen")
+
+        for step_cmd in (
+            [mf_bin, "run", "--design", "../designs/cgra"],
+            ["make", "2"],
+            ["make", "3"],
+        ):
+            sp = subprocess.run(step_cmd, cwd=str(mf_build), capture_output=True, text=True, check=False)
+            if sp.returncode != 0:
+                raise RuntimeError(
+                    f"Synthesis step `{' '.join(step_cmd)}` failed (rc={sp.returncode}): {(sp.stderr or sp.stdout)[-1500:]}"
+                )
+
+        tile_area: Optional[float] = None
+        stats = mf_build / "3-open-yosys-synthesis" / "stats.txt"
+        if stats.is_file():
+            for line in stats.read_text(encoding="utf-8", errors="replace").splitlines():
+                if "Chip area for module " in line:
+                    try:
+                        tile_area = round(float(line.split(": ")[1]) / 1_000_000.0, 4)
+                    except (IndexError, ValueError):
+                        pass
+                    break
+        if tile_area is None:
+            raise RuntimeError("Yosys synthesis completed but tile area could not be parsed from stats.txt.")
+
+        self._update_job(
+            job_id,
+            status="success",
+            info={
+                "progress": 100,
+                "stage": "done",
+                "timeCost": round(time.time() - t0, 1),
+                "tileArea": tile_area,
+                "spmArea": spm_area,
+                "spmPower": spm_power,
+            },
+        )
+
+    def _run_layout(self, job: dict[str, Any]) -> None:
+        job_id = _safe_id(job["id"], "job")
+        t0 = time.time()
+        jinfo = job.get("info") or {}
+        platform = _safe_id(jinfo.get("platform") or "nangate45", "nangate45")
+        verilog_dir = self._project_verilog_dir(job.get("project_id"))
+        if not (verilog_dir / "design.v").is_file():
+            raise FileNotFoundError(
+                "No generated SVerilog found for this project. Run 'Generate SVerilog' first."
+            )
+
+        work = self.work_root / "jobs" / job_id
+        work.mkdir(parents=True, exist_ok=True)
+
+        sdc_path = self.repo_root / "docker" / "constraint.sdc"
+        mk_path = self.repo_root / "docker" / "config.mk"
+        if jinfo.get("sdcContent"):
+            sdc_path = work / "constraint.sdc"
+            sdc_path.write_text(str(jinfo["sdcContent"]), encoding="utf-8")
+        if jinfo.get("mkContent"):
+            mk_path = work / "config.mk"
+            mk_path.write_text(str(jinfo["mkContent"]), encoding="utf-8")
+
+        self._update_job(job_id, status="running", info={"progress": 20, "stage": "prepare_openroad"})
+        orfs_flow = self.repo_root / "tools" / "OpenROAD-flow-scripts" / "flow"
+        cfg_path = prepare_openroad_files(
+            self.repo_root,
+            platform_name=platform,
+            constraint_file=sdc_path,
+            config_file=mk_path,
+            module_name="CgraTemplateRTL",
+            verilog_dir=verilog_dir,
+            orfs_flow_dir=orfs_flow,
+        )
+        rel_cfg = os.path.relpath(cfg_path, orfs_flow)
+        self._update_job(job_id, status="running", info={"progress": 40, "stage": "openroad_pnr"})
+        proc = subprocess.run(
+            ["make", f"DESIGN_CONFIG=./{rel_cfg}"],
+            cwd=str(orfs_flow),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout)[-2000:] or "OpenROAD layout failed")
+
+        img_src = orfs_flow / "reports" / platform / "CgraTemplateRTL" / "base" / "final_all.webp"
+        img_url = None
+        if img_src.is_file():
+            img_url = self._store_artifact("layout-images", f"{job_id}/final_all.webp", img_src.read_bytes())
+
+        self._update_job(
+            job_id,
+            status="success",
+            info={
+                "progress": 100,
+                "stage": "done",
+                "timeCost": round(time.time() - t0, 1),
+                "imageUrl": img_url,
+                "log": (proc.stdout + "\n" + proc.stderr)[-4000:],
+            },
+        )

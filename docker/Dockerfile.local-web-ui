@@ -1,0 +1,28 @@
+# Multi-stage Dockerfile for CGRA-Flow Local Offline Web UI.
+#
+# Single frontend source of truth: pulls `tancheng/cgra-flow-ui` and builds it
+# with `VITE_LOCAL_MODE=true` (zero Supabase, zero Vercel, zero login), paired
+# with CGRA-Flow's local Python backend (`web_ui/server.py`) and full toolchain.
+
+FROM node:22-slim AS ui-builder
+
+ARG UI_REPO=https://github.com/tancheng/cgra-flow-ui.git
+ARG UI_REF=main
+
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /ui
+RUN git clone --depth 1 --branch "${UI_REF}" "${UI_REPO}" . \
+    && npm ci --no-audit --no-fund \
+    && VITE_LOCAL_MODE=true npm run build
+
+FROM ghcr.io/tancheng/cgra-flow:pr118-demo
+
+COPY web_ui /WORK_REPO/CGRA-Flow/web_ui
+COPY --from=ui-builder /ui/dist /WORK_REPO/CGRA-Flow/web_ui/static
+COPY test/test_web_ui.py /WORK_REPO/CGRA-Flow/test/test_web_ui.py
+
+EXPOSE 8080
+WORKDIR /WORK_REPO/CGRA-Flow
+ENTRYPOINT ["/WORK_REPO/venv/bin/python", "-m", "web_ui.server", "--host", "0.0.0.0", "--port", "8080"]

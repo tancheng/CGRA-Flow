@@ -1,0 +1,146 @@
+"""Unit and HTTP API tests for CGRA-Flow local offline Portal Web UI (`web_ui`)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import urllib.request
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from web_ui.portal_backend import (
+    BENCHMARK_SOURCES,
+    PortalBackend,
+    portal_arch_to_neura_yaml,
+    portal_arch_to_vector_cgra_yaml,
+)
+from web_ui.server import create_server
+
+
+def _http_json(url: str, method: str = "GET", body: dict | None = None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+def test_portal_arch_converters_handle_disabled_tiles_and_config_mem():
+    sample_arch = {
+        "architecture": {
+            "name": "TestCGRA",
+            "multiCgraRows": 1,
+            "multiCgraColumns": 2,
+            "interTopology": "Mesh",
+            "totalSramKb": 512,
+            "dataBitwidth": 32,
+            "vectorLanes": 2,
+            "CGRAs": [
+                {
+                    "x": 0,
+                    "y": 0,
+                    "perCgraRows": 4,
+                    "perCgraColumns": 4,
+                    "configMemoryEntries": 24,
+                    "sramBanks": 8,
+                    "intraTopology": "Mesh",
+                    "PEs": [
+                        {"id": "pe-0-0-2-1", "x": 1, "y": 2, "disabled": True, "tileFunctionalUnits": {"alu": True}},
+                        {"id": "pe-0-0-0-0", "x": 0, "y": 0, "disabled": False, "tileFunctionalUnits": {"alu": True, "mul": True}},
+                        {"id": "pe-0-0-0-1", "x": 1, "y": 0, "disabled": False, "tileFunctionalUnits": {"alu": True}},
+                    ],
+                },
+                {
+                    "x": 1,
+                    "y": 0,
+                    "perCgraRows": 3,
+                    "perCgraColumns": 3,
+                    "configMemoryEntries": 24,
+                    "sramBanks": 8,
+                    "intraTopology": "Mesh",
+                    "PEs": [],
+                },
+            ],
+            "PEConnections": [
+                {"from": {"peId": "pe-0-0-0-0"}, "to": {"peId": "pe-0-0-0-1"}, "disabled": True}
+            ],
+        }
+    }
+
+    neura = portal_arch_to_neura_yaml(sample_arch)
+    assert neura["per_cgra_defaults"]["ctrl_mem_items"] == 24
+    assert any(ov["tile_x"] == 1 and ov["tile_y"] == 2 and ov["existence"] is False for ov in neura["tile_overrides"])
+    assert any(ov["tile_x"] == 0 and ov["tile_y"] == 0 and ov["fu_types"] == ["add", "mul"] for ov in neura["tile_overrides"])
+    assert len(neura["link_overrides"]) == 1
+    assert neura["link_overrides"][0]["src_tile_x"] == 0 and neura["link_overrides"][0]["dst_tile_x"] == 1
+
+    vcgra = portal_arch_to_vector_cgra_yaml(sample_arch)
+    assert vcgra["multi_cgra_defaults"]["columns"] == 2
+    assert vcgra["cgra_defaults"]["configMemSize"] == 24
+    assert vcgra["cgra_overrides"] == [{"cgra_x": 1, "cgra_y": 0, "rows": 3, "columns": 3}]
+    assert any(ov["tile_x"] == 1 and ov["tile_y"] == 2 and ov["existence"] is False for ov in vcgra["tile_overrides"])
+    assert any(ov["tile_x"] == 0 and ov["tile_y"] == 0 and ov["fu_types"] == ["add", "mul"] for ov in vcgra["tile_overrides"])
+    assert len(vcgra["link_overrides"]) == 1
+
+
+def test_portal_backend_recovers_stale_jobs_array_insert_and_storage(tmp_path: Path):
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "build" / "web_ui").mkdir(parents=True)
+    db_path = fake_repo / "build" / "web_ui" / "db.json"
+    db_path.write_text(
+        json.dumps(
+            {
+                "projects": [],
+                "jobs": [
+                    {"id": "stale-1", "project_id": "local-default", "type": "mapping", "status": "running", "info": {}}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    backend = PortalBackend(fake_repo)
+    proj = backend.query({"table": "projects", "op": "select", "filters": [{"op": "eq", "col": "id", "val": "local-default"}], "single": True})
+    assert proj["id"] == "local-default"
+
+    # Array insert used by DashboardPage
+    created = backend.query(
+        {"table": "projects", "op": "insert", "payload": [{"name": "P2", "data": {"architecture": {"multiCgraRows": 1}}}], "single": True}
+    )
+    assert created["name"] == "P2" and created["data"]["architecture"]["multiCgraRows"] == 1
+
+    stale = backend.query({"table": "jobs", "op": "select", "filters": [{"op": "eq", "col": "id", "val": "stale-1"}], "single": True})
+    assert stale["status"] == "failed"
+    assert "restart" in (stale.get("error_message") or "").lower()
+
+    url = backend._store_artifact("job-artifacts", "j1/fir/out.json", b'{"ok":true}')
+    assert url == "/api/storage/job-artifacts/j1/fir/out.json"
+    resolved = backend.resolve_storage_file("job-artifacts", "j1/fir/out.json")
+    assert resolved is not None and resolved.read_bytes() == b'{"ok":true}'
+
+
+def test_http_server_portal_db_and_storage_endpoints(tmp_path: Path):
+    server = create_server(host="127.0.0.1", port=0, repo_root=tmp_path)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        st, health = _http_json(f"{base}/api/health")
+        assert st == 200 and health["ok"] is True
+
+        st, res = _http_json(
+            f"{base}/api/db/query",
+            "POST",
+            {"table": "projects", "op": "select", "filters": [{"op": "eq", "col": "id", "val": "local-default"}], "single": True},
+        )
+        assert st == 200 and res["data"]["id"] == "local-default"
+
+        assert set(["bicg", "fir", "histogram", "relu", "axpy", "fft", "gemm", "gemv", "spmv"]).issubset(BENCHMARK_SOURCES.keys())
+    finally:
+        server.shutdown()
+        server.server_close()

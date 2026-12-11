@@ -1,0 +1,152 @@
+"""Local offline HTTP server for CGRA-Flow Portal Web UI (stdlib only, zero cloud dependencies)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import os
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import urlparse
+
+from web_ui.portal_backend import PortalBackend
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class CGRAFlowApp:
+    """Shared application container attached to the HTTP server."""
+
+    def __init__(self, repo_root: Path = REPO_ROOT):
+        self.repo_root = Path(repo_root).resolve()
+        self.portal = PortalBackend(self.repo_root)
+
+
+def make_handler(app: CGRAFlowApp, static_dir: Path = STATIC_DIR) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            if os.environ.get("CGRA_WEB_UI_DEBUG") == "1":
+                super().log_message(format, *args)
+
+        def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
+            body = json.dumps(data).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8"))
+
+        def _serve_static(self, rel_path: str) -> None:
+            clean = rel_path.lstrip("/") or "index.html"
+            target = (static_dir / clean).resolve()
+            if not str(target).startswith(str(static_dir.resolve())) or not target.is_file():
+                target = static_dir / "index.html"
+            if not target.is_file():
+                body = b"Frontend bundle not built. Run `npm --prefix web_ui/frontend run build`."
+                self.send_response(HTTPStatus.NOT_FOUND)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            mime, _ = mimetypes.guess_type(str(target))
+            if target.suffix == ".json":
+                mime = "application/json; charset=utf-8"
+            data = target.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime or "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            try:
+                if path == "/api/health":
+                    self._send_json({"ok": True, "repo_root": str(app.repo_root)})
+                    return
+                if path.startswith("/api/storage/"):
+                    rest = path[len("/api/storage/") :]
+                    parts = rest.split("/", 1)
+                    if len(parts) != 2:
+                        self._send_json({"error": "Invalid storage path"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    target = app.portal.resolve_storage_file(parts[0], parts[1])
+                    if target is None:
+                        self._send_json({"error": "Storage object not found"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    mime, _ = mimetypes.guess_type(str(target))
+                    if target.suffix == ".json":
+                        mime = "application/json; charset=utf-8"
+                    elif target.suffix == ".v":
+                        mime = "text/plain; charset=utf-8"
+                    data = target.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", mime or "application/octet-stream")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self._serve_static(path)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            try:
+                body = self._read_json()
+                if path == "/api/db/query":
+                    self._send_json({"data": app.portal.query(body)})
+                    return
+                self._send_json({"error": f"Unknown endpoint: {path}"}, status=HTTPStatus.NOT_FOUND)
+            except (ValueError, FileNotFoundError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    return Handler
+
+
+def create_server(host: str = "127.0.0.1", port: int = 8080, repo_root: Path = REPO_ROOT) -> ThreadingHTTPServer:
+    app = CGRAFlowApp(repo_root=repo_root)
+    handler_cls = make_handler(app, STATIC_DIR)
+    server = ThreadingHTTPServer((host, port), handler_cls)
+    server.app = app  # type: ignore[attr-defined]
+    return server
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description="CGRA-Flow Local Offline Web UI Server")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
+    parser.add_argument("--open", action="store_true", help="Open browser automatically")
+    args = parser.parse_args(argv)
+
+    server = create_server(host=args.host, port=args.port)
+    url = f"http://localhost:{args.port}"
+    print(f"CGRA-Flow Local Web UI listening at {url}", flush=True)
+    if args.open:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down CGRA-Flow Local Web UI...")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

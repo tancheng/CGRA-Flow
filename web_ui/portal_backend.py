@@ -593,6 +593,9 @@ class PortalBackend:
         arch_path = build_dir / "arch.yaml"
         dump_yaml(arch_dict, arch_path)
 
+        mc_def = arch_dict.get("multi_cgra_defaults") or {}
+        num_cgras = int(mc_def.get("rows", 1)) * int(mc_def.get("columns", 1))
+
         helper = f"""
 import os, sys
 sys.path.insert(0, {str(self.repo_root)!r})
@@ -625,7 +628,12 @@ opts = {{
     'dump_vtb': False,
     'max_cycles': None,
 }}
+# 1) Always generate single-CGRA CgraTemplateRTL (needed by Synthesis & OpenROAD Layout)
 MeshMultiCgraTemplateRTL_test.test_simplified_multi_cgra(opts, {str(arch_path)!r})
+
+# 2) When Multi-CGRA (> 1 CGRA), also generate MeshMultiCgraTemplateRTL
+if {num_cgras} >= 3:
+    MeshMultiCgraTemplateRTL_test.test_mesh_multi_hetero_cgra(opts, {str(arch_path)!r})
 """
         proc = subprocess.run(
             [sys.executable, "-c", helper],
@@ -642,11 +650,8 @@ MeshMultiCgraTemplateRTL_test.test_simplified_multi_cgra(opts, {str(arch_path)!r
             shutil.copy2(cgra_v_files[0], verilog_dir / "design.v")
 
         verilog_files: list[dict[str, Any]] = []
-        candidates = (
-            sorted(verilog_dir.glob("MeshMultiCgraTemplateRTL__*.v"))
-            or cgra_v_files
-            or sorted(verilog_dir.glob("*.v"))
-        )
+        multi_v_files = sorted(verilog_dir.glob("MeshMultiCgraTemplateRTL__*.v"))
+        candidates = (multi_v_files + cgra_v_files) or sorted(verilog_dir.glob("*.v"))
         for vf in candidates[:2]:
             url = self._store_artifact("verilog-files", f"{job_id}/{vf.name}", vf.read_bytes())
             verilog_files.append({"name": vf.name, "publicUrl": url})

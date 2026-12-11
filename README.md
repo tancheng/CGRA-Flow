@@ -57,7 +57,7 @@ Then open **http://localhost:8080** in your browser (no login or cloud account r
 If you don't need the Web UI and want an interactive shell with the toolchain pre-installed:
 ```sh
 docker pull cgra/neura-flow:latest
-docker run -it cgra/neura-flow:latest
+docker run -it cgra/neura-flow:latest bash
 source /WORK_REPO/venv/bin/activate
 ```
 
@@ -66,17 +66,21 @@ Building Docker Image from Dockerfile
 If you prefer to build the base toolchain image or the Local Web UI image locally:
 
 ```sh
-# Build the Local Web UI image (Intel/AMD x86_64 or Apple Silicon via --platform linux/amd64)
+# Build the base toolchain image
+docker build --platform linux/amd64 -f docker/Dockerfile -t cgra-flow:base .
+
+# Build and run the Local Web UI image (Intel/AMD x86_64 or Apple Silicon via --platform linux/amd64)
 docker build --platform linux/amd64 -f docker/Dockerfile.local-web-ui -t cgra-flow:local-web-ui .
+docker run --rm --platform linux/amd64 -p 127.0.0.1:8080:8080 cgra-flow:local-web-ui
 ```
 
 Execution (Manual / Local Workstation)
 --------------------------------------------------------
+Building the frontend bundle requires Node.js 22 (with npm), in addition to the toolchain from [Installation](#installation).
 ```sh
-# 1. Build the Web UI frontend bundle in local offline mode (once)
+# 1. Build the Web UI frontend bundle in local offline mode (once); the old bundle is replaced only after a successful build
 git clone --depth 1 https://github.com/tancheng/cgra-flow-ui.git /tmp/cgra-flow-ui
-(cd /tmp/cgra-flow-ui && npm ci && VITE_LOCAL_MODE=true npm run build)
-rm -rf web_ui/static && mkdir -p web_ui/static && cp -r /tmp/cgra-flow-ui/dist/. web_ui/static/
+(cd /tmp/cgra-flow-ui && npm ci && VITE_LOCAL_MODE=true npm run build) && rm -rf web_ui/static && mkdir -p web_ui/static && cp -r /tmp/cgra-flow-ui/dist/. web_ui/static/
 
 # 2. Start the local offline Web UI server on http://127.0.0.1:8080
 python -m web_ui.server --host 127.0.0.1 --port 8080
@@ -102,6 +106,7 @@ docker run --rm -it \
     -v /path/to/your/cloned/CGRA-Flow/web_ui/__init__.py:/WORK_REPO/CGRA-Flow/web_ui/__init__.py \
     -v /path/to/your/cloned/CGRA-Flow/web_ui/portal_backend.py:/WORK_REPO/CGRA-Flow/web_ui/portal_backend.py \
     -v /path/to/your/cloned/CGRA-Flow/web_ui/server.py:/WORK_REPO/CGRA-Flow/web_ui/server.py \
+    -v /path/to/your/cloned/CGRA-Flow/build/web_ui:/WORK_REPO/CGRA-Flow/build/web_ui \
     ghcr.io/tancheng/cgra-flow:local-web-ui
 ```
 

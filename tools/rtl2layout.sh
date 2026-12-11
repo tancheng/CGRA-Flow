@@ -22,6 +22,7 @@ if [ ! -d "$VECTOR_CGRA_BUILD" ]; then
     exit 1
 fi
 
+VECTOR_CGRA_BUILD="$(cd "$VECTOR_CGRA_BUILD" && pwd)"
 cd "$VECTOR_CGRA_BUILD"
 
 if [ ! -f "$SRC_V_FILE" ]; then
@@ -39,7 +40,7 @@ if [ -z "$SV2V_BIN" ]; then
 fi
 
 echo "Converting SystemVerilog ($SRC_V_FILE) to Verilog ($OUT_V_FILE)..."
-"$SV2V_BIN" "$SRC_V_FILE" | sed -E "s/^([[:space:]]*)module[[:space:]]+${DESIGN_NAME}[^[:space:](]*[[:space:]]*\(/\1module ${DESIGN_NAME} (/" > "$OUT_V_FILE"
+"$SV2V_BIN" "$SRC_V_FILE" | sed -E "s/^([[:space:]]*)module[[:space:]]+${DESIGN_NAME}(__[^[:space:](]*)?[[:space:]]*\(/\1module ${DESIGN_NAME} (/" > "$OUT_V_FILE"
 
 echo "Setting up OpenROAD flow directories..."
 mkdir -p "$OPENROAD_FLOW_DIR/designs/src/$DESIGN_NAME/"
@@ -49,7 +50,7 @@ PLATFORM_DIR="$OPENROAD_FLOW_DIR/designs/$PLATFORM/$DESIGN_NAME"
 mkdir -p "$PLATFORM_DIR"
 
 if [ -f "$WORK_REPO/docker/config.mk" ] && [ -f "$WORK_REPO/docker/constraint.sdc" ]; then
-    sed "1s|^export PLATFORM.*|export PLATFORM         = ${PLATFORM}|" "$WORK_REPO/docker/config.mk" > "$PLATFORM_DIR/config.mk"
+    sed -e "s|^export PLATFORM .*|export PLATFORM  = ${PLATFORM}|" -e "s|^export DESIGN_NAME .*|export DESIGN_NAME  = ${DESIGN_NAME}|" "$WORK_REPO/docker/config.mk" > "$PLATFORM_DIR/config.mk"
     cp "$WORK_REPO/docker/constraint.sdc" "$PLATFORM_DIR/constraint.sdc"
 else
     echo "❌ Error: Docker config.mk or constraint.sdc missing in $WORK_REPO/docker/" >&2

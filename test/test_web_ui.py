@@ -178,6 +178,19 @@ def test_http_server_portal_db_and_csrf_guards(tmp_path: Path):
             except urllib.error.HTTPError as err:
                 assert err.code == 403
 
+        # DNS rebinding: matching non-loopback Origin and Host are rejected with 403
+        rebind = urllib.request.Request(
+            f"{base}/api/db/query",
+            data=b'{"table":"projects","op":"delete"}',
+            method="POST",
+            headers={"Content-Type": "application/json", "Origin": f"http://attacker.example:{port}", "Host": f"attacker.example:{port}"},
+        )
+        try:
+            urllib.request.urlopen(rebind, timeout=5)
+            raise AssertionError("Expected 403 for rebound Host")
+        except urllib.error.HTTPError as err:
+            assert err.code == 403
+
         assert set(["bicg", "fir", "histogram", "relu", "axpy", "fft", "gemm", "gemv", "spmv"]).issubset(BENCHMARK_SOURCES.keys())
     finally:
         server.shutdown()

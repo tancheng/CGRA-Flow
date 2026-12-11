@@ -17,6 +17,7 @@ from web_ui.portal_backend import PortalBackend
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 class CGRAFlowApp:
@@ -74,6 +75,10 @@ def make_handler(app: CGRAFlowApp, static_dir: Path = STATIC_DIR) -> type[BaseHT
 
         def do_GET(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
+            host_err = self._check_host()
+            if host_err:
+                self._send_json({"error": host_err}, status=HTTPStatus.FORBIDDEN)
+                return
             try:
                 if path == "/api/health":
                     self._send_json({"ok": True, "repo_root": str(app.repo_root)})
@@ -104,6 +109,17 @@ def make_handler(app: CGRAFlowApp, static_dir: Path = STATIC_DIR) -> type[BaseHT
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
+        def _check_host(self) -> Optional[str]:
+            # Reject non-loopback Host headers to block DNS rebinding; any port is allowed for Docker port remapping.
+            req_host = (self.headers.get("Host") or "").strip()
+            try:
+                host_name = (urlparse(f"http://{req_host}").hostname or "").lower()
+            except ValueError:
+                return "Malformed Host header."
+            if host_name not in LOOPBACK_HOSTS:
+                return f"Host '{req_host}' rejected; open the UI via localhost or 127.0.0.1."
+            return None
+
         def _check_post_csrf(self) -> Optional[str]:
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if ctype != "application/json":
@@ -133,7 +149,7 @@ def make_handler(app: CGRAFlowApp, static_dir: Path = STATIC_DIR) -> type[BaseHT
 
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
-            csrf_err = self._check_post_csrf()
+            csrf_err = self._check_host() or self._check_post_csrf()
             if csrf_err:
                 self._send_json({"error": csrf_err}, status=HTTPStatus.FORBIDDEN)
                 return

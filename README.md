@@ -49,7 +49,7 @@ The Neura artifact is available on the [neura-asplos-ae](https://github.com/tanc
 Run the full-toolchain offline Web UI (Design, Neura Mapping, VectorCGRA RTL Tests & SVerilog, CACTI/Yosys Synthesis, and OpenROAD Layout) in one command:
 ```sh
 docker pull --platform linux/amd64 ghcr.io/tancheng/cgra-flow:local-web-ui
-docker run --rm --platform linux/amd64 -p 8080:8080 ghcr.io/tancheng/cgra-flow:local-web-ui
+docker run --rm --platform linux/amd64 -p 127.0.0.1:8080:8080 ghcr.io/tancheng/cgra-flow:local-web-ui
 ```
 Then open **http://localhost:8080** in your browser (no login or cloud account required).
 

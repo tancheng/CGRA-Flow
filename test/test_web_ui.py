@@ -164,18 +164,19 @@ def test_http_server_portal_db_and_csrf_guards(tmp_path: Path):
         except urllib.error.HTTPError as err:
             assert err.code == 403
 
-        # Cross-origin POST is rejected with 403
-        bad_origin = urllib.request.Request(
-            f"{base}/api/db/query",
-            data=b'{"table":"projects","op":"delete"}',
-            method="POST",
-            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
-        )
-        try:
-            urllib.request.urlopen(bad_origin, timeout=5)
-            raise AssertionError("Expected 403 for cross-origin POST")
-        except urllib.error.HTTPError as err:
-            assert err.code == 403
+        # Cross-origin, scheme-mismatched, and malformed Origin POSTs are rejected with 403
+        for bad_orig in ("https://evil.example", f"https://127.0.0.1:{port}", "http://["):
+            bad_origin = urllib.request.Request(
+                f"{base}/api/db/query",
+                data=b'{"table":"projects","op":"delete"}',
+                method="POST",
+                headers={"Content-Type": "application/json", "Origin": bad_orig},
+            )
+            try:
+                urllib.request.urlopen(bad_origin, timeout=5)
+                raise AssertionError(f"Expected 403 for Origin={bad_orig}")
+            except urllib.error.HTTPError as err:
+                assert err.code == 403
 
         assert set(["bicg", "fir", "histogram", "relu", "axpy", "fft", "gemm", "gemv", "spmv"]).issubset(BENCHMARK_SOURCES.keys())
     finally:

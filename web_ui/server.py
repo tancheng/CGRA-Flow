@@ -110,10 +110,25 @@ def make_handler(app: CGRAFlowApp, static_dir: Path = STATIC_DIR) -> type[BaseHT
                 return "Content-Type must be application/json."
             origin = self.headers.get("Origin")
             if origin:
-                origin_host = urlparse(origin).netloc.lower()
-                req_host = (self.headers.get("Host") or "").strip().lower()
-                if not origin_host or (req_host and origin_host != req_host):
-                    return f"Cross-origin POST rejected (Origin '{origin}' != Host '{req_host}')."
+                try:
+                    parsed_origin = urlparse(origin)
+                    origin_scheme = (parsed_origin.scheme or "").lower()
+                    origin_hostname = (parsed_origin.hostname or "").lower()
+                    origin_port = parsed_origin.port or (80 if origin_scheme == "http" else None)
+                except ValueError:
+                    return "Malformed Origin header."
+                if origin_scheme != "http" or not origin_hostname or origin_port is None:
+                    return f"Cross-origin POST rejected (Origin '{origin}')."
+                req_host = (self.headers.get("Host") or "").strip()
+                if req_host:
+                    try:
+                        parsed_host = urlparse(f"http://{req_host}")
+                        host_name = (parsed_host.hostname or "").lower()
+                        host_port = parsed_host.port or 80
+                    except ValueError:
+                        return "Malformed Host header."
+                    if (origin_hostname, origin_port) != (host_name, host_port):
+                        return f"Cross-origin POST rejected (Origin '{origin}' != Host '{req_host}')."
             return None
 
         def do_POST(self) -> None:  # noqa: N802

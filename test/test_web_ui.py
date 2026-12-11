@@ -49,8 +49,9 @@ def test_portal_arch_converters_handle_disabled_tiles_and_config_mem():
                     "sramBanks": 8,
                     "intraTopology": "Mesh",
                     "PEs": [
-                        {"x": 1, "y": 2, "disabled": True, "tileFunctionalUnits": {"add": True}},
-                        {"x": 0, "y": 0, "disabled": False, "tileFunctionalUnits": {"add": True, "mul": True}},
+                        {"id": "pe-0-0-2-1", "x": 1, "y": 2, "disabled": True, "tileFunctionalUnits": {"alu": True}},
+                        {"id": "pe-0-0-0-0", "x": 0, "y": 0, "disabled": False, "tileFunctionalUnits": {"alu": True, "mul": True}},
+                        {"id": "pe-0-0-0-1", "x": 1, "y": 0, "disabled": False, "tileFunctionalUnits": {"alu": True}},
                     ],
                 },
                 {
@@ -64,8 +65,8 @@ def test_portal_arch_converters_handle_disabled_tiles_and_config_mem():
                     "PEs": [],
                 },
             ],
-            "link_overrides": [
-                {"src_cgra_x": 0, "src_cgra_y": 0, "dst_cgra_x": 0, "dst_cgra_y": 0, "src_tile_x": 0, "src_tile_y": 0, "dst_tile_x": 1, "dst_tile_y": 0, "existence": False}
+            "PEConnections": [
+                {"from": {"peId": "pe-0-0-0-0"}, "to": {"peId": "pe-0-0-0-1"}, "disabled": True}
             ],
         }
     }
@@ -73,6 +74,9 @@ def test_portal_arch_converters_handle_disabled_tiles_and_config_mem():
     neura = portal_arch_to_neura_yaml(sample_arch)
     assert neura["per_cgra_defaults"]["ctrl_mem_items"] == 24
     assert any(ov["tile_x"] == 1 and ov["tile_y"] == 2 and ov["existence"] is False for ov in neura["tile_overrides"])
+    assert any(ov["tile_x"] == 0 and ov["tile_y"] == 0 and ov["fu_types"] == ["add", "mul"] for ov in neura["tile_overrides"])
+    assert len(neura["link_overrides"]) == 1
+    assert neura["link_overrides"][0]["src_tile_x"] == 0 and neura["link_overrides"][0]["dst_tile_x"] == 1
 
     vcgra = portal_arch_to_vector_cgra_yaml(sample_arch)
     assert vcgra["multi_cgra_defaults"]["columns"] == 2
@@ -83,7 +87,7 @@ def test_portal_arch_converters_handle_disabled_tiles_and_config_mem():
     assert len(vcgra["link_overrides"]) == 1
 
 
-def test_portal_backend_recovers_stale_jobs_and_serves_storage(tmp_path: Path):
+def test_portal_backend_recovers_stale_jobs_array_insert_and_storage(tmp_path: Path):
     fake_repo = tmp_path / "repo"
     (fake_repo / "build" / "web_ui").mkdir(parents=True)
     db_path = fake_repo / "build" / "web_ui" / "db.json"
@@ -102,6 +106,12 @@ def test_portal_backend_recovers_stale_jobs_and_serves_storage(tmp_path: Path):
     backend = PortalBackend(fake_repo)
     proj = backend.query({"table": "projects", "op": "select", "filters": [{"op": "eq", "col": "id", "val": "local-default"}], "single": True})
     assert proj["id"] == "local-default"
+
+    # Array insert used by DashboardPage
+    created = backend.query(
+        {"table": "projects", "op": "insert", "payload": [{"name": "P2", "data": {"architecture": {"multiCgraRows": 1}}}], "single": True}
+    )
+    assert created["name"] == "P2" and created["data"]["architecture"]["multiCgraRows"] == 1
 
     stale = backend.query({"table": "jobs", "op": "select", "filters": [{"op": "eq", "col": "id", "val": "stale-1"}], "single": True})
     assert stale["status"] == "failed"

@@ -120,7 +120,7 @@ def make_handler(app: CGRAFlowApp, static_dir: Path = STATIC_DIR) -> type[BaseHT
     return Handler
 
 
-def create_server(host: str = "0.0.0.0", port: int = 8080, repo_root: Path = REPO_ROOT) -> ThreadingHTTPServer:
+def create_server(host: str = "127.0.0.1", port: int = 8080, repo_root: Path = REPO_ROOT) -> ThreadingHTTPServer:
     app = CGRAFlowApp(repo_root=repo_root)
     handler_cls = make_handler(app, STATIC_DIR)
     server = ThreadingHTTPServer((host, port), handler_cls)
@@ -130,7 +130,7 @@ def create_server(host: str = "0.0.0.0", port: int = 8080, repo_root: Path = REP
 
 def main(argv: Optional[list[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="CGRA-Flow Local Offline Web UI Server")
-    parser.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     parser.add_argument("--open", action="store_true", help="Open browser automatically")
     args = parser.parse_args(argv)

@@ -57,8 +57,8 @@ UI_FU_TO_NEURA: dict[str, list[str]] = {
     "vfmul": ["vfmul"],
     "fadd_fadd": ["fadd_fadd"],
     "fmul_fadd": ["fmul_fadd"],
-    # Portal UI aliases
-    "alu": ["add", "logic", "shift", "cmp", "sel"],
+    # Portal UI aliases (logic/shift/cmp/sel have their own independent switches)
+    "alu": ["add"],
     "fp": ["fadd", "fmul", "fdiv"],
     "memory": ["mem", "mem_indexed", "alloca"],
     "control": ["phi", "loop_control", "grant", "return"],
@@ -110,6 +110,25 @@ def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _safe_id(raw: Any, fallback: str = "default") -> str:
+    text = str(raw or "").strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", text)
+    if not cleaned or cleaned in (".", "..") or ".." in cleaned:
+        return fallback
+    return cleaned
+
+
+def _get_project_arch(proj: dict[str, Any]) -> dict[str, Any]:
+    """Reads architecture JSON from `projects.data` (Portal canonical) with legacy fallback."""
+    val = proj.get("data")
+    if isinstance(val, dict) and val:
+        return val
+    legacy = proj.get("architecture")
+    if isinstance(legacy, dict) and legacy:
+        return legacy
+    return {}
+
+
 def _extract_tile_fu_types(tile_fus: Any) -> list[str]:
     if not isinstance(tile_fus, dict):
         return list(fuTypeList)
@@ -123,7 +142,53 @@ def _extract_tile_fu_types(tile_fus: Any) -> list[str]:
             if fu in fuTypeList and fu not in seen:
                 seen.add(fu)
                 enabled.append(fu)
-    return enabled or list(fuTypeList)
+    return enabled
+
+
+def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = False) -> list[dict[str, Any]]:
+    """Derives disabled link_overrides from Portal `PEConnections` plus explicit `link_overrides`."""
+    overrides: list[dict[str, Any]] = []
+    pe_lookup: dict[str, tuple[int, int, int, int]] = {}
+    for cg in arch.get("CGRAs") or []:
+        cx = int(cg.get("x", 0))
+        cy = int(cg.get("y", 0))
+        for pe in cg.get("PEs") or []:
+            pid = pe.get("id")
+            if pid:
+                pe_lookup[str(pid)] = (cx, cy, int(pe.get("x", 0)), int(pe.get("y", 0)))
+
+    for conn in arch.get("PEConnections") or []:
+        if not isinstance(conn, dict):
+            continue
+        is_disabled = conn.get("disabled") is True or conn.get("enabled") is False
+        if not is_disabled:
+            continue
+        src_id = (conn.get("from") or {}).get("peId")
+        dst_id = (conn.get("to") or {}).get("peId")
+        src = pe_lookup.get(str(src_id)) if src_id else None
+        dst = pe_lookup.get(str(dst_id)) if dst_id else None
+        if not src or not dst:
+            continue
+        if single_cgra_only and not (src[0] == 0 and src[1] == 0 and dst[0] == 0 and dst[1] == 0):
+            continue
+        overrides.append(
+            {
+                "src_cgra_x": src[0],
+                "src_cgra_y": src[1],
+                "dst_cgra_x": dst[0],
+                "dst_cgra_y": dst[1],
+                "src_tile_x": src[2],
+                "src_tile_y": src[3],
+                "dst_tile_x": dst[2],
+                "dst_tile_y": dst[3],
+                "existence": False,
+            }
+        )
+
+    for ov in arch.get("link_overrides") or []:
+        if isinstance(ov, dict):
+            overrides.append(dict(ov))
+    return overrides
 
 
 def portal_arch_to_neura_yaml(arch_wrapper: dict[str, Any]) -> dict[str, Any]:
@@ -163,7 +228,7 @@ def portal_arch_to_neura_yaml(arch_wrapper: dict[str, Any]) -> dict[str, Any]:
             tile_overrides.append(
                 {"cgra_x": 0, "cgra_y": 0, "tile_x": tx, "tile_y": ty, "existence": False}
             )
-        else:
+        elif isinstance(pe.get("tileFunctionalUnits"), dict):
             fus = _extract_tile_fu_types(pe.get("tileFunctionalUnits"))
             if set(fus) != set(fuTypeList):
                 tile_overrides.append(
@@ -179,6 +244,9 @@ def portal_arch_to_neura_yaml(arch_wrapper: dict[str, Any]) -> dict[str, Any]:
                 )
     if tile_overrides:
         data["tile_overrides"] = tile_overrides
+    link_overrides = _extract_link_overrides(arch, single_cgra_only=True)
+    if link_overrides:
+        data["link_overrides"] = link_overrides
     return data
 
 
@@ -258,8 +326,9 @@ def portal_arch_to_vector_cgra_yaml(arch_wrapper: dict[str, Any]) -> dict[str, A
         data["cgra_overrides"] = cgra_overrides
     if tile_overrides:
         data["tile_overrides"] = tile_overrides
-    if isinstance(arch.get("link_overrides"), list) and arch["link_overrides"]:
-        data["link_overrides"] = list(arch["link_overrides"])
+    link_overrides = _extract_link_overrides(arch, single_cgra_only=False)
+    if link_overrides:
+        data["link_overrides"] = link_overrides
     return data
 
 
@@ -270,7 +339,7 @@ def _default_portal_project() -> dict[str, Any]:
         "id": "local-default",
         "user_id": "local-user",
         "name": "Local CGRA-Flow Project",
-        "architecture": None,  # Workspace.jsx automatically populates defaultAppData when null
+        "data": None,  # Workspace.jsx automatically populates defaultAppData when null
         "created_at": now,
         "updated_at": now,
     }
@@ -317,7 +386,9 @@ class PortalBackend:
     def _save_db_unlocked(self, db: Optional[dict[str, list[dict[str, Any]]]] = None) -> None:
         target = db if db is not None else self._db
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.db_path.write_text(json.dumps(target, indent=2), encoding="utf-8")
+        tmp_path = self.db_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(target, indent=2), encoding="utf-8")
+        os.replace(tmp_path, self.db_path)
 
     def _match_filters(self, row: dict[str, Any], filters: list[dict[str, Any]]) -> bool:
         for f in filters:
@@ -345,7 +416,7 @@ class PortalBackend:
         if table not in ("projects", "jobs"):
             raise ValueError(f"Unknown table: {table}")
 
-        spawn_job_id: Optional[str] = None
+        spawn_job_ids: list[str] = []
         with self._lock:
             rows = self._db[table]
 
@@ -367,19 +438,27 @@ class PortalBackend:
 
             if op == "insert":
                 now = _iso_now()
-                item = dict(payload or {})
-                item.setdefault("id", str(uuid.uuid4()))
-                item.setdefault("user_id", "local-user")
-                item.setdefault("created_at", now)
-                item.setdefault("updated_at", now)
-                if table == "jobs":
-                    item.setdefault("status", "queued")
-                    item.setdefault("info", {})
-                    item.setdefault("error_message", None)
-                    spawn_job_id = item["id"]
-                rows.append(item)
+                raw_items = payload if isinstance(payload, list) else [payload or {}]
+                inserted: list[dict[str, Any]] = []
+                for raw_item in raw_items:
+                    item = dict(raw_item or {})
+                    raw_id = item.get("id")
+                    item["id"] = _safe_id(raw_id, str(uuid.uuid4())) if raw_id else str(uuid.uuid4())
+                    item.setdefault("user_id", "local-user")
+                    item.setdefault("created_at", now)
+                    item.setdefault("updated_at", now)
+                    if table == "jobs":
+                        item.setdefault("status", "queued")
+                        item.setdefault("info", {})
+                        item.setdefault("error_message", None)
+                        spawn_job_ids.append(item["id"])
+                    rows.append(item)
+                    inserted.append(dict(item))
                 self._save_db_unlocked()
-                res = dict(item)
+                if single or maybe_single:
+                    res: Any = inserted[0] if inserted else None
+                else:
+                    res = inserted if isinstance(payload, list) else inserted[0]
             elif op == "update":
                 now = _iso_now()
                 updated: list[dict[str, Any]] = []
@@ -398,8 +477,8 @@ class PortalBackend:
             else:
                 raise ValueError(f"Unsupported op: {op}")
 
-        if spawn_job_id is not None:
-            threading.Thread(target=self._execute_job, args=(spawn_job_id,), daemon=True).start()
+        for jid in spawn_job_ids:
+            threading.Thread(target=self._execute_job, args=(jid,), daemon=True).start()
         return res
 
     def _update_job(
@@ -511,7 +590,7 @@ class PortalBackend:
         return mlir_path, kname
 
     def _run_mapping(self, job: dict[str, Any], proj: dict[str, Any]) -> None:
-        job_id = job["id"]
+        job_id = _safe_id(job["id"], "job")
         t_start = time.time()
         jinfo = job.get("info") or {}
         raw_benches = jinfo.get("benchmarks") or ["fir"]
@@ -520,7 +599,7 @@ class PortalBackend:
 
         job_dir = self.work_root / "jobs" / job_id
         job_dir.mkdir(parents=True, exist_ok=True)
-        arch_dict = portal_arch_to_neura_yaml(proj.get("architecture") or {})
+        arch_dict = portal_arch_to_neura_yaml(_get_project_arch(proj))
         arch_yaml_path = job_dir / "architecture.yaml"
         dump_yaml(arch_dict, arch_yaml_path)
 
@@ -532,7 +611,8 @@ class PortalBackend:
 
         for bench in bench_list:
             bt0 = time.time()
-            bdir = job_dir / "benchmarks" / bench
+            safe_bench = _safe_id(bench, "bench")
+            bdir = job_dir / "benchmarks" / safe_bench
             bdir.mkdir(parents=True, exist_ok=True)
             try:
                 if custom_kernel and (bench == custom_kernel.get("name") or len(bench_list) == 1):
@@ -606,24 +686,35 @@ class PortalBackend:
         )
         self._update_job(job_id, status=status, info=info, error_message=err)
 
+    def _project_verilog_dir(self, project_id: Any) -> Path:
+        return self.work_root / "verilog" / _safe_id(project_id, "local-default")
+
     def _run_verilog_generation(self, job: dict[str, Any], proj: dict[str, Any]) -> None:
-        job_id = job["id"]
-        build_dir = self.repo_root / "build"
-        verilog_dir = build_dir / "verilog"
+        job_id = _safe_id(job["id"], "job")
+        verilog_dir = self._project_verilog_dir(proj.get("id"))
         if verilog_dir.exists():
             shutil.rmtree(verilog_dir)
         verilog_dir.mkdir(parents=True, exist_ok=True)
 
-        arch_dict = portal_arch_to_vector_cgra_yaml(proj.get("architecture") or {})
-        arch_path = build_dir / "arch.yaml"
+        arch_dict = portal_arch_to_vector_cgra_yaml(_get_project_arch(proj))
+        arch_path = verilog_dir / "arch.yaml"
         dump_yaml(arch_dict, arch_path)
 
         mc_def = arch_dict.get("multi_cgra_defaults") or {}
-        num_cgras = int(mc_def.get("rows", 1)) * int(mc_def.get("columns", 1))
+        mc_rows = int(mc_def.get("rows", 1))
+        mc_cols = int(mc_def.get("columns", 1))
+        num_cgras = mc_rows * mc_cols
+        if num_cgras > 1 and (mc_rows < 2 or mc_cols < 2):
+            raise ValueError(
+                f"VectorCGRA MeshNetworkRTL requires both Multi-CGRA rows >= 2 and columns >= 2 "
+                f"(current design is {mc_rows}x{mc_cols}; PyOCN does not support 1D meshes). "
+                "Please use 1x1 or at least 2x2."
+            )
 
         helper = f"""
 import os, sys
 sys.path.insert(0, {str(self.repo_root)!r})
+from pymtl3 import mk_bits, clog2
 from pymtl3.passes.backends.verilog import VerilogPlaceholderPass, VerilogTranslationPass
 from VectorCGRA.multi_cgra.test import MeshMultiCgraTemplateRTL_test
 from VectorCGRA.cgra.test import CgraTemplateRTL_test
@@ -656,9 +747,66 @@ opts = {{
 # 1) Always generate single-CGRA CgraTemplateRTL (needed by Synthesis & OpenROAD Layout)
 MeshMultiCgraTemplateRTL_test.test_simplified_multi_cgra(opts, {str(arch_path)!r})
 
-# 2) When Multi-CGRA (> 1 CGRA), also generate MeshMultiCgraTemplateRTL
-if {num_cgras} >= 3:
-    MeshMultiCgraTemplateRTL_test.test_mesh_multi_hetero_cgra(opts, {str(arch_path)!r})
+# 2) For any Multi-CGRA (>= 2 CGRAs, including 1x2, 2x1, 2x2, hetero) and any configMemSize,
+#    translate MeshMultiCgraTemplateRTL directly without hardcoded 2x2 test packets or fixed 4-bit CtrlAddrType.
+if {num_cgras} >= 2:
+    from VectorCGRA.multi_cgra.arch_parser.ArchParser import ArchParser
+    from VectorCGRA.multi_cgra.MeshMultiCgraTemplateRTL import MeshMultiCgraTemplateRTL
+    from VectorCGRA.fu.flexible.FlexibleFuRTL import FlexibleFuRTL
+    from VectorCGRA.fu.single.AdderRTL import AdderRTL
+    from VectorCGRA.fu.single.MulRTL import MulRTL
+    from VectorCGRA.fu.single.LogicRTL import LogicRTL
+    from VectorCGRA.fu.single.ShifterRTL import ShifterRTL
+    from VectorCGRA.fu.single.PhiRTL import PhiRTL
+    from VectorCGRA.fu.single.CompRTL import CompRTL
+    from VectorCGRA.fu.single.GrantRTL import GrantRTL
+    from VectorCGRA.fu.single.MemUnitRTL import MemUnitRTL
+    from VectorCGRA.fu.single.SelRTL import SelRTL
+    from VectorCGRA.fu.single.RetRTL import RetRTL
+    from VectorCGRA.fu.triple.ThreeMulAdderShifterRTL import ThreeMulAdderShifterRTL
+    from VectorCGRA.fu.double.SeqMulAdderRTL import SeqMulAdderRTL
+    from VectorCGRA.fu.vector.VectorMulComboRTL import VectorMulComboRTL
+    from VectorCGRA.fu.vector.VectorAdderComboRTL import VectorAdderComboRTL
+    from VectorCGRA.lib.messages import mk_data, mk_ctrl, mk_cgra_payload, mk_intra_cgra_pkt
+
+    arch_parser = ArchParser({str(arch_path)!r})
+    mc = arch_parser.parse_multi_cgra_param()
+    cgras_flat = [c for row in mc.cgras for c in row]
+    n_cgras = mc.rows * mc.cols
+    largest = max(cgras_flat, key=lambda c: c.rows * c.columns)
+    num_tiles = largest.rows * largest.columns
+    ctrl_mem_size = max(max(int(c.configMemSize) for c in cgras_flat), 2)
+    num_banks_per_cgra = 2
+    data_mem_size_per_bank = 32
+    data_mem_size_global = data_mem_size_per_bank * num_banks_per_cgra * n_cgras
+    per_cgra_data_size = data_mem_size_global // n_cgras
+    controller2addr_map = {{i: [i * per_cgra_data_size, (i + 1) * per_cgra_data_size - 1] for i in range(n_cgras)}}
+
+    DataType = mk_data(32, 1)
+    DataAddrType = mk_bits(clog2(data_mem_size_global))
+    CtrlType = mk_ctrl(4, 2, 8, 8, 16)
+    CtrlAddrType = mk_bits(clog2(ctrl_mem_size))
+    CgraPayloadType = mk_cgra_payload(DataType, DataAddrType, CtrlType, CtrlAddrType)
+    IntraCgraPktType = mk_intra_cgra_pkt(mc.cols, mc.rows, num_tiles, CgraPayloadType)
+    FuList = [AdderRTL, MulRTL, LogicRTL, ShifterRTL, PhiRTL, CompRTL, GrantRTL, MemUnitRTL, SelRTL, RetRTL, SeqMulAdderRTL, VectorMulComboRTL, VectorAdderComboRTL]
+
+    id2validTiles = {{i: c.getValidTiles() for i, c in enumerate(cgras_flat)}}
+    id2validLinks = {{i: c.getValidLinks() for i, c in enumerate(cgras_flat)}}
+    id2dataSPM = {{i: c.dataSPM for i, c in enumerate(cgras_flat)}}
+    id2ctrlMemSize_map = {{i: c.configMemSize for i, c in enumerate(cgras_flat)}}
+    id2cgraSize_map = {{i: [c.rows, c.columns] for i, c in enumerate(cgras_flat)}}
+
+    th = MeshMultiCgraTemplateRTL_test.TestHarness(
+        MeshMultiCgraTemplateRTL, FlexibleFuRTL, FuList, IntraCgraPktType,
+        mc.rows, mc.cols, ctrl_mem_size, data_mem_size_global,
+        data_mem_size_per_bank, num_banks_per_cgra, 16,
+        [], [], 1, 1,
+        id2ctrlMemSize_map, id2cgraSize_map,
+        id2validTiles, id2validLinks, id2dataSPM,
+        True, controller2addr_map, [], lambda a, b: True,
+    )
+    th.elaborate()
+    _translate_only_config(th, opts, duts=['dut'])
 """
         proc = subprocess.run(
             [sys.executable, "-c", helper],
@@ -723,49 +871,70 @@ if {num_cgras} >= 3:
     def _run_synthesis(self, job: dict[str, Any], proj: dict[str, Any]) -> None:
         job_id = job["id"]
         t0 = time.time()
-        arch = (proj.get("architecture") or {}).get("architecture", {})
+        arch_wrapper = _get_project_arch(proj)
+        arch = arch_wrapper.get("architecture", arch_wrapper) if isinstance(arch_wrapper, dict) else {}
         cgras = arch.get("CGRAs") or [{}]
         first = cgras[0]
         spm_kb = max(int(first.get("sramBanks", 4)), 1)
         rows = max(int(first.get("perCgraRows", 4)), 1)
+
+        verilog_dir = self._project_verilog_dir(proj.get("id"))
+        design_v = verilog_dir / "design.v"
+        if not design_v.is_file():
+            raise FileNotFoundError(
+                "No generated SVerilog found for this project. Run 'Generate SVerilog' first."
+            )
 
         self._update_job(job_id, status="running", info={"progress": 15, "stage": "cacti"})
         cacti = run_cacti_estimation(self.repo_root, spm_size_kb=spm_kb, read_ports=rows, write_ports=rows)
         spm_power = round(cacti.spm_power_mw, 4) if cacti else None
         spm_area = round(cacti.spm_area_mm2, 6) if cacti else None
 
-        tile_area: Optional[float] = None
-        design_v = self.repo_root / "build" / "verilog" / "design.v"
-        if design_v.is_file():
-            self._update_job(job_id, status="running", info={"progress": 40, "stage": "sv2v", "timeCost": round(time.time() - t0, 1)})
-            sv2v_bin = self.repo_root / "tools" / "sv2v" / "bin" / "sv2v"
-            sv2v_out = self.repo_root / "build" / "verilog" / "design_sv2v.v"
-            if sv2v_bin.is_file():
-                p = subprocess.run([str(sv2v_bin), str(design_v)], capture_output=True, text=True, check=False)
-                if p.returncode == 0 and p.stdout:
-                    sv2v_out.write_text(re.sub(r"CgraTemplateRTL__.*", "CgraTemplateRTL (", p.stdout), encoding="utf-8")
+        self._update_job(job_id, status="running", info={"progress": 40, "stage": "sv2v", "timeCost": round(time.time() - t0, 1)})
+        sv2v_bin = self.repo_root / "tools" / "sv2v" / "bin" / "sv2v"
+        if not sv2v_bin.is_file():
+            raise FileNotFoundError(f"sv2v binary not found at {sv2v_bin}")
+        sv2v_out = verilog_dir / "design_sv2v.v"
+        p = subprocess.run([str(sv2v_bin), str(design_v)], capture_output=True, text=True, check=False)
+        if p.returncode != 0 or not p.stdout.strip():
+            raise RuntimeError(f"sv2v conversion failed (rc={p.returncode}): {(p.stderr or p.stdout)[-1500:]}")
+        sv2v_out.write_text(re.sub(r"CgraTemplateRTL__.*", "CgraTemplateRTL (", p.stdout), encoding="utf-8")
 
-            mflowgen_rtl = self.repo_root / "tools" / "mflowgen" / "designs" / "cgra" / "rtl" / "outputs" / "design.v"
-            if sv2v_out.is_file() and mflowgen_rtl.parent.is_dir():
-                self._update_job(job_id, status="running", info={"progress": 65, "stage": "mflowgen+yosys", "timeCost": round(time.time() - t0, 1)})
-                shutil.copy2(sv2v_out, mflowgen_rtl)
-                mf_build = self.repo_root / "tools" / "mflowgen" / "build"
-                if mf_build.exists():
-                    shutil.rmtree(mf_build)
-                mf_build.mkdir(parents=True, exist_ok=True)
-                mf_bin = shutil.which("mflowgen") or str(Path(sys.executable).parent / "mflowgen")
-                subprocess.run([mf_bin, "run", "--design", "../designs/cgra"], cwd=str(mf_build), check=False)
-                subprocess.run(["make", "2"], cwd=str(mf_build), check=False)
-                subprocess.run(["make", "3"], cwd=str(mf_build), check=False)
-                stats = mf_build / "3-open-yosys-synthesis" / "stats.txt"
-                if stats.is_file():
-                    for line in stats.read_text(encoding="utf-8", errors="replace").splitlines():
-                        if "Chip area for module " in line:
-                            try:
-                                tile_area = round(float(line.split(": ")[1]) / 1_000_000.0, 4)
-                            except (IndexError, ValueError):
-                                pass
-                            break
+        mflowgen_rtl = self.repo_root / "tools" / "mflowgen" / "designs" / "cgra" / "rtl" / "outputs" / "design.v"
+        if not mflowgen_rtl.parent.is_dir():
+            raise FileNotFoundError(f"mflowgen CGRA design directory not found: {mflowgen_rtl.parent}")
+
+        self._update_job(job_id, status="running", info={"progress": 65, "stage": "mflowgen+yosys", "timeCost": round(time.time() - t0, 1)})
+        shutil.copy2(sv2v_out, mflowgen_rtl)
+        mf_build = self.repo_root / "tools" / "mflowgen" / "build"
+        if mf_build.exists():
+            shutil.rmtree(mf_build)
+        mf_build.mkdir(parents=True, exist_ok=True)
+        mf_bin = shutil.which("mflowgen") or str(Path(sys.executable).parent / "mflowgen")
+
+        for step_cmd in (
+            [mf_bin, "run", "--design", "../designs/cgra"],
+            ["make", "2"],
+            ["make", "3"],
+        ):
+            sp = subprocess.run(step_cmd, cwd=str(mf_build), capture_output=True, text=True, check=False)
+            if sp.returncode != 0:
+                raise RuntimeError(
+                    f"Synthesis step `{' '.join(step_cmd)}` failed (rc={sp.returncode}): {(sp.stderr or sp.stdout)[-1500:]}"
+                )
+
+        tile_area: Optional[float] = None
+        stats = mf_build / "3-open-yosys-synthesis" / "stats.txt"
+        if stats.is_file():
+            for line in stats.read_text(encoding="utf-8", errors="replace").splitlines():
+                if "Chip area for module " in line:
+                    try:
+                        tile_area = round(float(line.split(": ")[1]) / 1_000_000.0, 4)
+                    except (IndexError, ValueError):
+                        pass
+                    break
+        if tile_area is None:
+            raise RuntimeError("Yosys synthesis completed but tile area could not be parsed from stats.txt.")
 
         self._update_job(
             job_id,
@@ -781,10 +950,16 @@ if {num_cgras} >= 3:
         )
 
     def _run_layout(self, job: dict[str, Any]) -> None:
-        job_id = job["id"]
+        job_id = _safe_id(job["id"], "job")
         t0 = time.time()
         jinfo = job.get("info") or {}
-        platform = str(jinfo.get("platform") or "nangate45")
+        platform = _safe_id(jinfo.get("platform") or "nangate45", "nangate45")
+        verilog_dir = self._project_verilog_dir(job.get("project_id"))
+        if not (verilog_dir / "design.v").is_file():
+            raise FileNotFoundError(
+                "No generated SVerilog found for this project. Run 'Generate SVerilog' first."
+            )
+
         work = self.work_root / "jobs" / job_id
         work.mkdir(parents=True, exist_ok=True)
 
@@ -805,6 +980,7 @@ if {num_cgras} >= 3:
             constraint_file=sdc_path,
             config_file=mk_path,
             module_name="CgraTemplateRTL",
+            verilog_dir=verilog_dir,
             orfs_flow_dir=orfs_flow,
         )
         rel_cfg = os.path.relpath(cfg_path, orfs_flow)

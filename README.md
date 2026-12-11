@@ -17,7 +17,7 @@ CGRA-Flow is an integrated framework for CGRA compilation, exploration, synthesi
 
 User Interface Snapshot/Demo
 --------------------------------------------------------------------------
-![20241028](https://github.com/tancheng/CGRA-Flow/blob/master/doc/neura-flow.gif)
+![Neura-Flow demo 20260307](https://github.com/user-attachments/assets/bb8ae79b-ecf5-4b13-ade3-935b39a449c5)
 
 An online demo of the web UI is available at https://cgra-flow.vercel.app (click "Try as Guest", no sign-up needed). It supports visual architecture design, built-in and custom C/C++/MLIR kernel compilation & mapping, DFG/instruction visualization, PyMTL3 RTL component tests, and SystemVerilog generation; logic synthesis and physical layout require a local Docker runner. The web UI source is at [tancheng/cgra-flow-ui](https://github.com/tancheng/cgra-flow-ui). To explore the full RTL-to-layout flow, please set up CGRA-Flow locally or leverage the Docker image.
 
@@ -43,7 +43,7 @@ The Neura artifact is available on the [neura-asplos-ae](https://github.com/tanc
 > If you encounter an OOM (out of memory) error during the RTL2Layout stage, this indicates insufficient memory on your machine.
 > Based on our experience, routing for a single CGRA with 2×2 tiles requires approximately 100 GB of memory.
 > You can switch to a machine with larger memory capacity to proceed with RTL2Layout.
-> We provided a RTL2Layout [script](https://github.com/tancheng/CGRA-Flow/blob/master/Rtl2Layout.sh) without invoking the GUI. Please ensure to modify any custom parameters accordingly.
+> We provided a headless RTL2Layout script at [tools/rtl2layout.sh](tools/rtl2layout.sh) without invoking the GUI. Please ensure to modify any custom parameters accordingly.
 
 ### Local Web UI (Recommended — Mac / Linux / Windows, no X11 needed)
 Run the full-toolchain offline Web UI (Design, Neura Mapping, VectorCGRA RTL Tests & SVerilog, CACTI/Yosys Synthesis, and OpenROAD Layout) in one command:
@@ -73,7 +73,12 @@ docker build --platform linux/amd64 -f docker/Dockerfile.local-web-ui -t cgra-fl
 Execution (Manual / Local Workstation)
 --------------------------------------------------------
 ```sh
-# Start the local offline Web UI server on http://127.0.0.1:8080
+# 1. Build the Web UI frontend bundle in local offline mode (once)
+git clone --depth 1 https://github.com/tancheng/cgra-flow-ui.git /tmp/cgra-flow-ui
+(cd /tmp/cgra-flow-ui && npm ci && VITE_LOCAL_MODE=true npm run build)
+rm -rf web_ui/static && mkdir -p web_ui/static && cp -r /tmp/cgra-flow-ui/dist/. web_ui/static/
+
+# 2. Start the local offline Web UI server on http://127.0.0.1:8080
 python -m web_ui.server --host 127.0.0.1 --port 8080
 ```
 
@@ -88,13 +93,15 @@ Contribution Guide
 --------------------------------------------------------
 👋 Welcome Contributors!
 
-To contribute to this project, you can clone the GitHub repository and mount it into the Docker container so you can edit code on your host machine while testing inside the container environment:
+To contribute to this project, you can clone the GitHub repository and mount your edited Python backend files into the Docker container (while keeping the prebuilt `web_ui/static` frontend bundle packaged in the image):
 ```shell
 docker run --rm -it \
     --platform linux/amd64 \
     -p 127.0.0.1:8080:8080 \
     -v /path/to/your/cloned/CGRA-Flow/common:/WORK_REPO/CGRA-Flow/common \
-    -v /path/to/your/cloned/CGRA-Flow/web_ui:/WORK_REPO/CGRA-Flow/web_ui \
+    -v /path/to/your/cloned/CGRA-Flow/web_ui/__init__.py:/WORK_REPO/CGRA-Flow/web_ui/__init__.py \
+    -v /path/to/your/cloned/CGRA-Flow/web_ui/portal_backend.py:/WORK_REPO/CGRA-Flow/web_ui/portal_backend.py \
+    -v /path/to/your/cloned/CGRA-Flow/web_ui/server.py:/WORK_REPO/CGRA-Flow/web_ui/server.py \
     ghcr.io/tancheng/cgra-flow:local-web-ui
 ```
 

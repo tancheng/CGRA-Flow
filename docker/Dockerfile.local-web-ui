@@ -23,6 +23,8 @@ COPY common /WORK_REPO/CGRA-Flow/common
 COPY web_ui /WORK_REPO/CGRA-Flow/web_ui
 COPY --from=ui-builder /ui/dist /WORK_REPO/CGRA-Flow/web_ui/static
 COPY test/test_web_ui.py /WORK_REPO/CGRA-Flow/test/test_web_ui.py
+COPY tools/rtl2layout.sh /WORK_REPO/CGRA-Flow/tools/rtl2layout.sh
+RUN rm -f /WORK_REPO/CGRA-Flow/Rtl2Layout.sh
 
 EXPOSE 8080
 WORKDIR /WORK_REPO/CGRA-Flow

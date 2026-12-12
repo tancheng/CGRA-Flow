@@ -997,9 +997,11 @@ if {num_cgras} >= 2:
         )
         rel_cfg = os.path.relpath(cfg_path, orfs_flow)
         self._update_job(job_id, status="running", info={"progress": 40, "stage": "openroad_pnr"})
+        orfs_env = {**os.environ, "QT_QPA_PLATFORM": os.environ.get("QT_QPA_PLATFORM", "offscreen")}
         proc = subprocess.run(
             ["make", f"DESIGN_CONFIG=./{rel_cfg}"],
             cwd=str(orfs_flow),
+            env=orfs_env,
             capture_output=True,
             text=True,
             check=False,

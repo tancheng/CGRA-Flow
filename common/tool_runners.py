@@ -156,9 +156,15 @@ def prepare_openroad_files(
     module_name: str = "CgraTemplateRTL",
     verilog_dir: Optional[Union[str, Path]] = None,
     orfs_flow_dir: Optional[Union[str, Path]] = None,
-    run_sv2v: bool = True,
+    run_sv2v: bool = False,
 ) -> Path:
     """Prepares Verilog, config.mk, and constraint.sdc for OpenROAD-flow-scripts.
+
+    By default the generated SystemVerilog is handed to ORFS as-is and read by
+    Yosys' slang frontend (`SYNTH_HDL_FRONTEND = slang` in docker/config.mk).
+    Running sv2v first turns array-indexed muxes into dynamic part-selects that
+    Yosys maps to huge shifters, roughly 4x-ing the instance count, so it is
+    now opt-in via `run_sv2v=True`.
 
     Fixes legacy `constructDependencyFiles` bugs:
       - Never mutates global `os.getcwd()`

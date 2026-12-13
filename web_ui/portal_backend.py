@@ -902,22 +902,63 @@ if {num_cgras} >= 2:
         spm_power = round(cacti.spm_power_mw, 4) if cacti else None
         spm_area = round(cacti.spm_area_mm2, 6) if cacti else None
 
-        self._update_job(job_id, status="running", info={"progress": 40, "stage": "sv2v", "timeCost": round(time.time() - t0, 1)})
-        sv2v_bin = self.repo_root / "tools" / "sv2v" / "bin" / "sv2v"
-        if not sv2v_bin.is_file():
-            raise FileNotFoundError(f"sv2v binary not found at {sv2v_bin}")
-        sv2v_out = verilog_dir / "design_sv2v.v"
-        p = subprocess.run([str(sv2v_bin), str(design_v)], capture_output=True, text=True, check=False)
-        if p.returncode != 0 or not p.stdout.strip():
-            raise RuntimeError(f"sv2v conversion failed (rc={p.returncode}): {(p.stderr or p.stdout)[-1500:]}")
-        sv2v_out.write_text(re.sub(r"CgraTemplateRTL__.*", "CgraTemplateRTL (", p.stdout), encoding="utf-8")
+        def _find_slang_yosys() -> Optional[str]:
+            candidates: list[str] = []
+            if os.environ.get("YOSYS_BIN"):
+                candidates.append(os.environ["YOSYS_BIN"])
+            found = shutil.which("yosys")
+            if found:
+                candidates.append(found)
+            orfs_yosys = "/OpenROAD-flow-scripts/tools/install/yosys/bin/yosys"
+            if os.path.isfile(orfs_yosys):
+                candidates.append(orfs_yosys)
+            for ybin in candidates:
+                chk = subprocess.run(
+                    [ybin, "-m", "slang", "-p", "help read_slang"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if chk.returncode == 0:
+                    return ybin
+            return None
 
         mflowgen_rtl = self.repo_root / "tools" / "mflowgen" / "designs" / "cgra" / "rtl" / "outputs" / "design.v"
         if not mflowgen_rtl.parent.is_dir():
             raise FileNotFoundError(f"mflowgen CGRA design directory not found: {mflowgen_rtl.parent}")
 
+        mflowgen_yosys_cfg = (
+            self.repo_root / "tools" / "mflowgen" / "steps" / "open-yosys-synthesis" / "configure.yml"
+        )
+        mflowgen_supports_slang = (
+            mflowgen_yosys_cfg.is_file()
+            and "synth_slang.ys" in mflowgen_yosys_cfg.read_text(encoding="utf-8", errors="replace")
+        )
+        slang_yosys = _find_slang_yosys() if mflowgen_supports_slang else None
+        mf_env = dict(os.environ)
+        if slang_yosys:
+            # Feed SystemVerilog directly to mflowgen + Yosys slang frontend
+            # (skipping sv2v avoids ~4x mux gate-count bloat).
+            self._update_job(job_id, status="running", info={"progress": 40, "stage": "prepare_sv", "timeCost": round(time.time() - t0, 1)})
+            raw_sv = design_v.read_text(encoding="utf-8", errors="replace")
+            mflowgen_rtl.write_text(
+                re.sub(r"CgraTemplateRTL__.*", "CgraTemplateRTL (", raw_sv),
+                encoding="utf-8",
+            )
+            mf_env["YOSYS_BIN"] = slang_yosys
+        else:
+            self._update_job(job_id, status="running", info={"progress": 40, "stage": "sv2v", "timeCost": round(time.time() - t0, 1)})
+            sv2v_bin = self.repo_root / "tools" / "sv2v" / "bin" / "sv2v"
+            if not sv2v_bin.is_file():
+                raise FileNotFoundError(f"sv2v binary not found at {sv2v_bin}")
+            sv2v_out = verilog_dir / "design_sv2v.v"
+            p = subprocess.run([str(sv2v_bin), str(design_v)], capture_output=True, text=True, check=False)
+            if p.returncode != 0 or not p.stdout.strip():
+                raise RuntimeError(f"sv2v conversion failed (rc={p.returncode}): {(p.stderr or p.stdout)[-1500:]}")
+            sv2v_out.write_text(re.sub(r"CgraTemplateRTL__.*", "CgraTemplateRTL (", p.stdout), encoding="utf-8")
+            shutil.copy2(sv2v_out, mflowgen_rtl)
+
         self._update_job(job_id, status="running", info={"progress": 65, "stage": "mflowgen+yosys", "timeCost": round(time.time() - t0, 1)})
-        shutil.copy2(sv2v_out, mflowgen_rtl)
         mf_build = self.repo_root / "tools" / "mflowgen" / "build"
         if mf_build.exists():
             shutil.rmtree(mf_build)
@@ -929,7 +970,7 @@ if {num_cgras} >= 2:
             ["make", "2"],
             ["make", "3"],
         ):
-            sp = subprocess.run(step_cmd, cwd=str(mf_build), capture_output=True, text=True, check=False)
+            sp = subprocess.run(step_cmd, cwd=str(mf_build), env=mf_env, capture_output=True, text=True, check=False)
             if sp.returncode != 0:
                 raise RuntimeError(
                     f"Synthesis step `{' '.join(step_cmd)}` failed (rc={sp.returncode}): {(sp.stderr or sp.stdout)[-1500:]}"

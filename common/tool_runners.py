@@ -180,6 +180,7 @@ def prepare_openroad_files(
     )
 
     design_v = v_dir / "design.v"
+    sv2v_converted = False
     if design_v.is_file():
         design_sv = v_dir / "design.sv"
         shutil.copy2(design_v, design_sv)
@@ -191,6 +192,7 @@ def prepare_openroad_files(
                     cwd=str(v_dir),
                     check=True,
                 )
+                sv2v_converted = True
 
         # Standardize top module name while preserving line breaks.
         standardized_lines: list[str] = []
@@ -221,9 +223,9 @@ def prepare_openroad_files(
         lines[0] = f"export PLATFORM         = {platform_name}\n"
     else:
         lines = [f"export PLATFORM         = {platform_name}\n"]
-    # When falling back to sv2v-converted Verilog, clear any slang frontend
-    # directive so ORFS uses its standard Verilog frontend instead.
-    if run_sv2v:
+    # Only clear SYNTH_HDL_FRONTEND when sv2v actually converted the RTL so a
+    # missing sv2v binary never strips slang from raw SystemVerilog.
+    if sv2v_converted:
         lines = [
             "export SYNTH_HDL_FRONTEND =\n"
             if re.match(r"^\s*(?:export\s+)?SYNTH_HDL_FRONTEND\s*[:?]?=", line)
@@ -267,7 +269,7 @@ def run_opensta_power_estimation(
     sta_bin = shutil.which("sta")
     if not sta_bin:
         candidate = Path("/OpenROAD-flow-scripts/tools/install/OpenROAD/bin/sta")
-        if candidate.is_file():
+        if candidate.is_file() and os.access(candidate, os.X_OK):
             sta_bin = str(candidate)
     if not sta_bin:
         return None
@@ -289,13 +291,16 @@ def run_opensta_power_estimation(
         "exit\n",
         encoding="utf-8",
     )
-    proc = subprocess.run(
-        [sta_bin, "-no_splash", "-exit", str(tcl_path)],
-        cwd=str(run_dir),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [sta_bin, "-no_splash", "-exit", str(tcl_path)],
+            cwd=str(run_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
     if proc.returncode != 0:
         return None
     return parse_opensta_power(proc.stdout)

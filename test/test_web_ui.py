@@ -257,13 +257,28 @@ def test_tool_runners_cacti_yosys_and_openroad(tmp_path: Path):
     assert copied_v.startswith("module CgraTemplateRTL (\n  input logic clk\n")
     assert dst_cfg.read_text(encoding="utf-8").splitlines()[0] == "export PLATFORM         = asap7"
 
-    # When run_sv2v=True is explicitly requested, any slang frontend directive
-    # in config.mk must be cleared so ORFS uses its standard Verilog frontend.
+    # When run_sv2v=True is requested but sv2v is missing, keep slang intact.
     cfg_slang = tmp_path / "config_slang.mk"
     cfg_slang.write_text(
         "export PLATFORM = asap7\nexport SYNTH_HDL_FRONTEND = slang\n",
         encoding="utf-8",
     )
+    dst_cfg_no_sv2v = prepare_openroad_files(
+        tmp_path,
+        platform_name="nangate45",
+        constraint_file=sdc,
+        config_file=cfg_slang,
+        verilog_dir=v_dir,
+        orfs_flow_dir=orfs_dir,
+        run_sv2v=True,
+    )
+    assert "SYNTH_HDL_FRONTEND = slang" in dst_cfg_no_sv2v.read_text(encoding="utf-8")
+
+    # Once sv2v is present and runs, SYNTH_HDL_FRONTEND must be cleared.
+    fake_sv2v = tmp_path / "tools" / "sv2v" / "bin" / "sv2v"
+    fake_sv2v.parent.mkdir(parents=True, exist_ok=True)
+    fake_sv2v.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_sv2v.chmod(0o755)
     dst_cfg_sv2v = prepare_openroad_files(
         tmp_path,
         platform_name="nangate45",

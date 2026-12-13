@@ -360,6 +360,7 @@ class PortalBackend:
         self.storage_root.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.RLock()
+        self._synth_lock = threading.Lock()
         self._db: dict[str, list[dict[str, Any]]] = self._load_db()
 
     def _load_db(self) -> dict[str, list[dict[str, Any]]]:
@@ -931,82 +932,83 @@ if {num_cgras} >= 2:
         if not mflowgen_rtl.parent.is_dir():
             raise FileNotFoundError(f"mflowgen CGRA design directory not found: {mflowgen_rtl.parent}")
 
-        mflowgen_yosys_cfg = (
-            self.repo_root / "tools" / "mflowgen" / "steps" / "open-yosys-synthesis" / "configure.yml"
-        )
-        mflowgen_supports_slang = (
-            mflowgen_yosys_cfg.is_file()
-            and "synth_slang.ys" in mflowgen_yosys_cfg.read_text(encoding="utf-8", errors="replace")
-        )
-        slang_yosys = _find_slang_yosys() if mflowgen_supports_slang else None
-        mf_env = dict(os.environ)
-        if slang_yosys:
-            # Feed SystemVerilog directly to mflowgen + Yosys slang frontend
-            # (skipping sv2v avoids ~4x mux gate-count bloat).
-            self._update_job(job_id, status="running", info={"progress": 40, "stage": "prepare_sv", "timeCost": round(time.time() - t0, 1)})
-            raw_sv = design_v.read_text(encoding="utf-8", errors="replace")
-            mflowgen_rtl.write_text(
-                re.sub(r"CgraTemplateRTL__.*", "CgraTemplateRTL (", raw_sv),
-                encoding="utf-8",
+        with self._synth_lock:
+            mflowgen_yosys_cfg = (
+                self.repo_root / "tools" / "mflowgen" / "steps" / "open-yosys-synthesis" / "configure.yml"
             )
-            mf_env["YOSYS_BIN"] = slang_yosys
-        else:
-            self._update_job(job_id, status="running", info={"progress": 40, "stage": "sv2v", "timeCost": round(time.time() - t0, 1)})
-            sv2v_bin = self.repo_root / "tools" / "sv2v" / "bin" / "sv2v"
-            if not sv2v_bin.is_file():
-                raise FileNotFoundError(f"sv2v binary not found at {sv2v_bin}")
-            sv2v_out = verilog_dir / "design_sv2v.v"
-            p = subprocess.run([str(sv2v_bin), str(design_v)], capture_output=True, text=True, check=False)
-            if p.returncode != 0 or not p.stdout.strip():
-                raise RuntimeError(f"sv2v conversion failed (rc={p.returncode}): {(p.stderr or p.stdout)[-1500:]}")
-            sv2v_out.write_text(re.sub(r"CgraTemplateRTL__.*", "CgraTemplateRTL (", p.stdout), encoding="utf-8")
-            shutil.copy2(sv2v_out, mflowgen_rtl)
-
-        self._update_job(job_id, status="running", info={"progress": 65, "stage": "mflowgen+yosys", "timeCost": round(time.time() - t0, 1)})
-        mf_build = self.repo_root / "tools" / "mflowgen" / "build"
-        if mf_build.exists():
-            shutil.rmtree(mf_build)
-        mf_build.mkdir(parents=True, exist_ok=True)
-        mf_bin = shutil.which("mflowgen") or str(Path(sys.executable).parent / "mflowgen")
-
-        for step_cmd in (
-            [mf_bin, "run", "--design", "../designs/cgra"],
-            ["make", "2"],
-            ["make", "3"],
-        ):
-            sp = subprocess.run(step_cmd, cwd=str(mf_build), env=mf_env, capture_output=True, text=True, check=False)
-            if sp.returncode != 0:
-                raise RuntimeError(
-                    f"Synthesis step `{' '.join(step_cmd)}` failed (rc={sp.returncode}): {(sp.stderr or sp.stdout)[-1500:]}"
+            mflowgen_supports_slang = (
+                mflowgen_yosys_cfg.is_file()
+                and "synth_slang.ys" in mflowgen_yosys_cfg.read_text(encoding="utf-8", errors="replace")
+            )
+            slang_yosys = _find_slang_yosys() if mflowgen_supports_slang else None
+            mf_env = dict(os.environ)
+            if slang_yosys:
+                # Feed SystemVerilog directly to mflowgen + Yosys slang frontend
+                # (skipping sv2v avoids ~4x mux gate-count bloat).
+                self._update_job(job_id, status="running", info={"progress": 40, "stage": "prepare_sv", "timeCost": round(time.time() - t0, 1)})
+                raw_sv = design_v.read_text(encoding="utf-8", errors="replace")
+                mflowgen_rtl.write_text(
+                    re.sub(r"CgraTemplateRTL__.*", "CgraTemplateRTL (", raw_sv),
+                    encoding="utf-8",
                 )
+                mf_env["YOSYS_BIN"] = slang_yosys
+            else:
+                self._update_job(job_id, status="running", info={"progress": 40, "stage": "sv2v", "timeCost": round(time.time() - t0, 1)})
+                sv2v_bin = self.repo_root / "tools" / "sv2v" / "bin" / "sv2v"
+                if not sv2v_bin.is_file():
+                    raise FileNotFoundError(f"sv2v binary not found at {sv2v_bin}")
+                sv2v_out = verilog_dir / "design_sv2v.v"
+                p = subprocess.run([str(sv2v_bin), str(design_v)], capture_output=True, text=True, check=False)
+                if p.returncode != 0 or not p.stdout.strip():
+                    raise RuntimeError(f"sv2v conversion failed (rc={p.returncode}): {(p.stderr or p.stdout)[-1500:]}")
+                sv2v_out.write_text(re.sub(r"CgraTemplateRTL__.*", "CgraTemplateRTL (", p.stdout), encoding="utf-8")
+                shutil.copy2(sv2v_out, mflowgen_rtl)
 
-        tile_area: Optional[float] = None
-        stats = mf_build / "3-open-yosys-synthesis" / "stats.txt"
-        if stats.is_file():
-            for line in stats.read_text(encoding="utf-8", errors="replace").splitlines():
-                if "Chip area for module " in line:
-                    try:
-                        tile_area = round(float(line.split(": ")[1]) / 1_000_000.0, 4)
-                    except (IndexError, ValueError):
-                        pass
-                    break
-        if tile_area is None:
-            raise RuntimeError("Yosys synthesis completed but tile area could not be parsed from stats.txt.")
+            self._update_job(job_id, status="running", info={"progress": 65, "stage": "mflowgen+yosys", "timeCost": round(time.time() - t0, 1)})
+            mf_build = self.repo_root / "tools" / "mflowgen" / "build"
+            if mf_build.exists():
+                shutil.rmtree(mf_build)
+            mf_build.mkdir(parents=True, exist_ok=True)
+            mf_bin = shutil.which("mflowgen") or str(Path(sys.executable).parent / "mflowgen")
 
-        self._update_job(
-            job_id,
-            status="running",
-            info={"progress": 85, "stage": "opensta_power", "timeCost": round(time.time() - t0, 1)},
-        )
-        synth_dir = mf_build / "3-open-yosys-synthesis"
-        tile_power = run_opensta_power_estimation(
-            synth_dir / "outputs" / "design.v",
-            synth_dir / "inputs" / "adk" / "stdcells.lib",
-            design_name="CgraTemplateRTL",
-            clock_period_ns=2.0,
-            toggle_activity=0.2,
-            work_dir=synth_dir,
-        )
+            for step_cmd in (
+                [mf_bin, "run", "--design", "../designs/cgra"],
+                ["make", "2"],
+                ["make", "3"],
+            ):
+                sp = subprocess.run(step_cmd, cwd=str(mf_build), env=mf_env, capture_output=True, text=True, check=False)
+                if sp.returncode != 0:
+                    raise RuntimeError(
+                        f"Synthesis step `{' '.join(step_cmd)}` failed (rc={sp.returncode}): {(sp.stderr or sp.stdout)[-1500:]}"
+                    )
+
+            tile_area: Optional[float] = None
+            stats = mf_build / "3-open-yosys-synthesis" / "stats.txt"
+            if stats.is_file():
+                for line in stats.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if "Chip area for module " in line:
+                        try:
+                            tile_area = round(float(line.split(": ")[1]) / 1_000_000.0, 4)
+                        except (IndexError, ValueError):
+                            pass
+                        break
+            if tile_area is None:
+                raise RuntimeError("Yosys synthesis completed but tile area could not be parsed from stats.txt.")
+
+            self._update_job(
+                job_id,
+                status="running",
+                info={"progress": 85, "stage": "opensta_power", "timeCost": round(time.time() - t0, 1)},
+            )
+            synth_dir = mf_build / "3-open-yosys-synthesis"
+            tile_power = run_opensta_power_estimation(
+                synth_dir / "outputs" / "design.v",
+                synth_dir / "inputs" / "adk" / "stdcells.lib",
+                design_name="CgraTemplateRTL",
+                clock_period_ns=2.0,
+                toggle_activity=0.2,
+                work_dir=synth_dir,
+            )
 
         self._update_job(
             job_id,

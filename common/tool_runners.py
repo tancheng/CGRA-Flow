@@ -221,6 +221,15 @@ def prepare_openroad_files(
         lines[0] = f"export PLATFORM         = {platform_name}\n"
     else:
         lines = [f"export PLATFORM         = {platform_name}\n"]
+    # When falling back to sv2v-converted Verilog, clear any slang frontend
+    # directive so ORFS uses its standard Verilog frontend instead.
+    if run_sv2v:
+        lines = [
+            "export SYNTH_HDL_FRONTEND =\n"
+            if re.match(r"^\s*(?:export\s+)?SYNTH_HDL_FRONTEND\s*[:?]?=", line)
+            else line
+            for line in lines
+        ]
     dst_config.write_text("".join(lines), encoding="utf-8")
     return dst_config
 

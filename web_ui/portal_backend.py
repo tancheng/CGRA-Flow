@@ -1027,6 +1027,10 @@ if {num_cgras} >= 2:
 
         self._update_job(job_id, status="running", info={"progress": 20, "stage": "prepare_openroad"})
         orfs_flow = self.repo_root / "tools" / "OpenROAD-flow-scripts" / "flow"
+        mk_text = mk_path.read_text(encoding="utf-8", errors="replace")
+        uses_slang = bool(
+            re.search(r"^\s*(?:export\s+)?SYNTH_HDL_FRONTEND\s*[:?]?=\s*slang\b", mk_text, re.MULTILINE)
+        )
         cfg_path = prepare_openroad_files(
             self.repo_root,
             platform_name=platform,
@@ -1035,6 +1039,7 @@ if {num_cgras} >= 2:
             module_name="CgraTemplateRTL",
             verilog_dir=verilog_dir,
             orfs_flow_dir=orfs_flow,
+            run_sv2v=not uses_slang,
         )
         rel_cfg = os.path.relpath(cfg_path, orfs_flow)
         self._update_job(job_id, status="running", info={"progress": 40, "stage": "openroad_pnr"})

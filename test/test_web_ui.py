@@ -199,7 +199,22 @@ def test_http_server_portal_db_and_csrf_guards(tmp_path: Path):
 
 def test_tool_runners_cacti_yosys_and_openroad(tmp_path: Path):
     import os
-    from common.tool_runners import parse_cacti_output, parse_yosys_area, prepare_openroad_files
+    from common.tool_runners import (
+        parse_cacti_output,
+        parse_opensta_power,
+        parse_yosys_area,
+        prepare_openroad_files,
+    )
+
+    opensta_sample = (
+        "Group                  Internal  Switching    Leakage      Total\n"
+        "                          Power      Power      Power      Power (Watts)\n"
+        "----------------------------------------------------------------\n"
+        "Total                  2.36e-02   9.37e-03   5.17e-03   3.82e-02 100.0%\n"
+    )
+    pwr_mw = parse_opensta_power(opensta_sample)
+    assert pwr_mw is not None and abs(pwr_mw - 38.2) < 1e-6
+    assert parse_opensta_power("no power line here") is None
 
     cacti_sample = (
         "Power Components:\n"
@@ -241,3 +256,38 @@ def test_tool_runners_cacti_yosys_and_openroad(tmp_path: Path):
     copied_v = (orfs_dir / "designs" / "src" / "CgraTemplateRTL" / "CgraTemplateRTL.v").read_text(encoding="utf-8")
     assert copied_v.startswith("module CgraTemplateRTL (\n  input logic clk\n")
     assert dst_cfg.read_text(encoding="utf-8").splitlines()[0] == "export PLATFORM         = asap7"
+
+    # When run_sv2v=True is requested but sv2v is missing, keep slang intact.
+    cfg_slang = tmp_path / "config_slang.mk"
+    cfg_slang.write_text(
+        "export PLATFORM = asap7\nexport SYNTH_HDL_FRONTEND = slang\n",
+        encoding="utf-8",
+    )
+    dst_cfg_no_sv2v = prepare_openroad_files(
+        tmp_path,
+        platform_name="nangate45",
+        constraint_file=sdc,
+        config_file=cfg_slang,
+        verilog_dir=v_dir,
+        orfs_flow_dir=orfs_dir,
+        run_sv2v=True,
+    )
+    assert "SYNTH_HDL_FRONTEND = slang" in dst_cfg_no_sv2v.read_text(encoding="utf-8")
+
+    # Once sv2v is present and runs, SYNTH_HDL_FRONTEND must be cleared.
+    fake_sv2v = tmp_path / "tools" / "sv2v" / "bin" / "sv2v"
+    fake_sv2v.parent.mkdir(parents=True, exist_ok=True)
+    fake_sv2v.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_sv2v.chmod(0o755)
+    dst_cfg_sv2v = prepare_openroad_files(
+        tmp_path,
+        platform_name="nangate45",
+        constraint_file=sdc,
+        config_file=cfg_slang,
+        verilog_dir=v_dir,
+        orfs_flow_dir=orfs_dir,
+        run_sv2v=True,
+    )
+    sv2v_cfg_text = dst_cfg_sv2v.read_text(encoding="utf-8")
+    assert "export SYNTH_HDL_FRONTEND =\n" in sv2v_cfg_text
+    assert "SYNTH_HDL_FRONTEND = slang" not in sv2v_cfg_text

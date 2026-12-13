@@ -156,9 +156,15 @@ def prepare_openroad_files(
     module_name: str = "CgraTemplateRTL",
     verilog_dir: Optional[Union[str, Path]] = None,
     orfs_flow_dir: Optional[Union[str, Path]] = None,
-    run_sv2v: bool = True,
+    run_sv2v: bool = False,
 ) -> Path:
     """Prepares Verilog, config.mk, and constraint.sdc for OpenROAD-flow-scripts.
+
+    By default the generated SystemVerilog is handed to ORFS as-is and read by
+    Yosys' slang frontend (`SYNTH_HDL_FRONTEND = slang` in docker/config.mk).
+    Running sv2v first turns array-indexed muxes into dynamic part-selects that
+    Yosys maps to huge shifters, roughly 4x-ing the instance count, so it is
+    now opt-in via `run_sv2v=True`.
 
     Fixes legacy `constructDependencyFiles` bugs:
       - Never mutates global `os.getcwd()`
@@ -174,6 +180,7 @@ def prepare_openroad_files(
     )
 
     design_v = v_dir / "design.v"
+    sv2v_converted = False
     if design_v.is_file():
         design_sv = v_dir / "design.sv"
         shutil.copy2(design_v, design_sv)
@@ -185,6 +192,7 @@ def prepare_openroad_files(
                     cwd=str(v_dir),
                     check=True,
                 )
+                sv2v_converted = True
 
         # Standardize top module name while preserving line breaks.
         standardized_lines: list[str] = []
@@ -215,8 +223,87 @@ def prepare_openroad_files(
         lines[0] = f"export PLATFORM         = {platform_name}\n"
     else:
         lines = [f"export PLATFORM         = {platform_name}\n"]
+    # Only clear SYNTH_HDL_FRONTEND when sv2v actually converted the RTL so a
+    # missing sv2v binary never strips slang from raw SystemVerilog.
+    if sv2v_converted:
+        lines = [
+            "export SYNTH_HDL_FRONTEND =\n"
+            if re.match(r"^\s*(?:export\s+)?SYNTH_HDL_FRONTEND\s*[:?]?=", line)
+            else line
+            for line in lines
+        ]
     dst_config.write_text("".join(lines), encoding="utf-8")
     return dst_config
+
+
+def parse_opensta_power(stdout: str) -> Optional[float]:
+    """Parses total power (converted from Watts to mW) from OpenSTA `report_power` output."""
+    for line in stdout.splitlines():
+        m = re.match(
+            r"^\s*Total\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)\b",
+            line,
+        )
+        if m:
+            try:
+                total_watts = float(m.group(4))
+                return round(total_watts * 1000.0, 4)
+            except ValueError:
+                return None
+    return None
+
+
+def run_opensta_power_estimation(
+    netlist_path: Union[str, Path],
+    liberty_path: Union[str, Path],
+    *,
+    design_name: str = "CgraTemplateRTL",
+    clock_port: str = "clk",
+    clock_period_ns: float = 2.0,
+    toggle_activity: float = 0.2,
+    work_dir: Optional[Union[str, Path]] = None,
+) -> Optional[float]:
+    """Runs standalone OpenSTA `report_power` on a Yosys gate-level netlist.
+
+    Returns total logic power in mW, or `None` if `sta` is unavailable or fails.
+    """
+    sta_bin = shutil.which("sta")
+    if not sta_bin:
+        candidate = Path("/OpenROAD-flow-scripts/tools/install/OpenROAD/bin/sta")
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            sta_bin = str(candidate)
+    if not sta_bin:
+        return None
+
+    netlist = Path(netlist_path).resolve()
+    liberty = Path(liberty_path).resolve()
+    if not netlist.is_file() or not liberty.is_file():
+        return None
+
+    run_dir = Path(work_dir).resolve() if work_dir else netlist.parent
+    tcl_path = run_dir / "opensta_power.tcl"
+    tcl_path.write_text(
+        f'read_liberty "{liberty}"\n'
+        f'read_verilog "{netlist}"\n'
+        f"link_design {design_name}\n"
+        f"create_clock -name core_clock -period {clock_period_ns} [get_ports {clock_port}]\n"
+        f"set_power_activity -global -activity {toggle_activity}\n"
+        "report_power\n"
+        "exit\n",
+        encoding="utf-8",
+    )
+    try:
+        proc = subprocess.run(
+            [sta_bin, "-no_splash", "-exit", str(tcl_path)],
+            cwd=str(run_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    return parse_opensta_power(proc.stdout)
 
 
 def run_openroad_flow(orfs_flow_dir: Union[str, Path], design_config_path: Union[str, Path]) -> subprocess.CompletedProcess:

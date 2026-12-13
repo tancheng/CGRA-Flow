@@ -31,7 +31,11 @@ import yaml
 from common.arch_yaml import FlowList, dump_yaml
 from common.constants import fuTypeList
 from common.neura_compiler import NeuraCompiler, NeuraCompilerError, NeuraToolchain
-from common.tool_runners import prepare_openroad_files, run_cacti_estimation
+from common.tool_runners import (
+    prepare_openroad_files,
+    run_cacti_estimation,
+    run_opensta_power_estimation,
+)
 
 # Maps Portal UI camelCase FU keys -> Neura / VectorCGRA canonical FU names.
 UI_FU_TO_NEURA: dict[str, list[str]] = {
@@ -991,12 +995,28 @@ if {num_cgras} >= 2:
 
         self._update_job(
             job_id,
+            status="running",
+            info={"progress": 85, "stage": "opensta_power", "timeCost": round(time.time() - t0, 1)},
+        )
+        synth_dir = mf_build / "3-open-yosys-synthesis"
+        tile_power = run_opensta_power_estimation(
+            synth_dir / "outputs" / "design.v",
+            synth_dir / "inputs" / "adk" / "stdcells.lib",
+            design_name="CgraTemplateRTL",
+            clock_period_ns=2.0,
+            toggle_activity=0.2,
+            work_dir=synth_dir,
+        )
+
+        self._update_job(
+            job_id,
             status="success",
             info={
                 "progress": 100,
                 "stage": "done",
                 "timeCost": round(time.time() - t0, 1),
                 "tileArea": tile_area,
+                "tilePower": tile_power,
                 "spmArea": spm_area,
                 "spmPower": spm_power,
             },
@@ -1055,10 +1075,23 @@ if {num_cgras} >= 2:
         if proc.returncode != 0:
             raise RuntimeError((proc.stderr or proc.stdout)[-2000:] or "OpenROAD layout failed")
 
-        img_src = orfs_flow / "reports" / platform / "CgraTemplateRTL" / "base" / "final_all.webp"
-        img_url = None
-        if img_src.is_file():
-            img_url = self._store_artifact("layout-images", f"{job_id}/final_all.webp", img_src.read_bytes())
+        reports_dir = orfs_flow / "reports" / platform / "CgraTemplateRTL" / "base"
+        layout_views = (
+            ("all", "final_all.webp"),
+            ("routing", "final_routing.webp"),
+            ("congestion", "final_congestion.webp"),
+            ("clocks", "final_clocks.webp"),
+            ("placement", "final_placement.webp"),
+            ("ir_drop", "final_ir_drop.webp"),
+        )
+        images: dict[str, str] = {}
+        for view_key, filename in layout_views:
+            img_path = reports_dir / filename
+            if img_path.is_file():
+                images[view_key] = self._store_artifact(
+                    "layout-images", f"{job_id}/{filename}", img_path.read_bytes()
+                )
+        img_url = images.get("all") or next(iter(images.values()), None)
 
         self._update_job(
             job_id,
@@ -1068,6 +1101,7 @@ if {num_cgras} >= 2:
                 "stage": "done",
                 "timeCost": round(time.time() - t0, 1),
                 "imageUrl": img_url,
+                "images": images,
                 "log": (proc.stdout + "\n" + proc.stderr)[-4000:],
             },
         )

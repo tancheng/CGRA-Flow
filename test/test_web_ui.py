@@ -199,7 +199,22 @@ def test_http_server_portal_db_and_csrf_guards(tmp_path: Path):
 
 def test_tool_runners_cacti_yosys_and_openroad(tmp_path: Path):
     import os
-    from common.tool_runners import parse_cacti_output, parse_yosys_area, prepare_openroad_files
+    from common.tool_runners import (
+        parse_cacti_output,
+        parse_opensta_power,
+        parse_yosys_area,
+        prepare_openroad_files,
+    )
+
+    opensta_sample = (
+        "Group                  Internal  Switching    Leakage      Total\n"
+        "                          Power      Power      Power      Power (Watts)\n"
+        "----------------------------------------------------------------\n"
+        "Total                  2.36e-02   9.37e-03   5.17e-03   3.82e-02 100.0%\n"
+    )
+    pwr_mw = parse_opensta_power(opensta_sample)
+    assert pwr_mw is not None and abs(pwr_mw - 38.2) < 1e-6
+    assert parse_opensta_power("no power line here") is None
 
     cacti_sample = (
         "Power Components:\n"

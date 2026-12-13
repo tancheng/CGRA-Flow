@@ -16,7 +16,29 @@ This guide walks through generating a single-CGRA SystemVerilog design with Vect
 
 ---
 
-## 2. Step-by-Step Reproduction
+## 2. Option A: Local Offline Web UI (Browser, Recommended)
+
+The browser-based Local Web UI runs inside the same `ghcr.io/tancheng/cgra-flow:local-web-ui` Docker container (no X11/XQuartz required):
+
+```bash
+docker pull --platform linux/amd64 ghcr.io/tancheng/cgra-flow:local-web-ui
+
+docker run --rm --platform linux/amd64 \
+  --memory=16g --memory-swap=16g --cpus=6 \
+  -p 127.0.0.1:8080:8080 \
+  ghcr.io/tancheng/cgra-flow:local-web-ui
+```
+
+1. Open **http://localhost:8080** in your browser.
+2. In **Design**, configure a single CGRA (e.g., 2×2 tiles; for a 16 GB laptop, keep FU types slim such as `add` + `mem`) and click **Generate SVerilog**.
+3. Open the **Layout** tab:
+   - **Report Area/Power** (left): runs **CACTI** (SPM area/power), **mflowgen + Yosys (`slang`)** (tile area), and **OpenSTA** (tile logic power).
+   - **Place and Route** (right): choose **`nangate45`** (or `asap7` on a ≥64 GB server) and click **RTL → Layout**.
+4. Once finished, switch between the rendered layout tabs directly in the browser (**Full Layout**, **Routing**, **Congestion**, **Clock Tree**, **Placement**, **IR Drop**).
+
+---
+
+## 3. Option B: Headless CLI Reproduction (Docker Shell)
 
 ### Step 1: Launch the CGRA-Flow Docker container (memory-capped)
 
@@ -103,7 +125,7 @@ for f in layout_out/final_*.webp; do sips -s format png "$f" --out "${f%.webp}.p
 
 ---
 
-## 3. Sample Reference Run (`nangate45`, 2×2 Single CGRA, 16-bit, `add + mem`)
+## 4. Sample Reference Run (`nangate45`, 2×2 Single CGRA, 16-bit, `add + mem`)
 
 | Metric | Result |
 |---|---|

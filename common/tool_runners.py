@@ -234,6 +234,73 @@ def prepare_openroad_files(
     return dst_config
 
 
+def parse_opensta_power(stdout: str) -> Optional[float]:
+    """Parses total power (converted from Watts to mW) from OpenSTA `report_power` output."""
+    for line in stdout.splitlines():
+        m = re.match(
+            r"^\s*Total\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)\b",
+            line,
+        )
+        if m:
+            try:
+                total_watts = float(m.group(4))
+                return round(total_watts * 1000.0, 4)
+            except ValueError:
+                return None
+    return None
+
+
+def run_opensta_power_estimation(
+    netlist_path: Union[str, Path],
+    liberty_path: Union[str, Path],
+    *,
+    design_name: str = "CgraTemplateRTL",
+    clock_port: str = "clk",
+    clock_period_ns: float = 2.0,
+    toggle_activity: float = 0.2,
+    work_dir: Optional[Union[str, Path]] = None,
+) -> Optional[float]:
+    """Runs standalone OpenSTA `report_power` on a Yosys gate-level netlist.
+
+    Returns total logic power in mW, or `None` if `sta` is unavailable or fails.
+    """
+    sta_bin = shutil.which("sta")
+    if not sta_bin:
+        candidate = Path("/OpenROAD-flow-scripts/tools/install/OpenROAD/bin/sta")
+        if candidate.is_file():
+            sta_bin = str(candidate)
+    if not sta_bin:
+        return None
+
+    netlist = Path(netlist_path).resolve()
+    liberty = Path(liberty_path).resolve()
+    if not netlist.is_file() or not liberty.is_file():
+        return None
+
+    run_dir = Path(work_dir).resolve() if work_dir else netlist.parent
+    tcl_path = run_dir / "opensta_power.tcl"
+    tcl_path.write_text(
+        f'read_liberty "{liberty}"\n'
+        f'read_verilog "{netlist}"\n'
+        f"link_design {design_name}\n"
+        f"create_clock -name core_clock -period {clock_period_ns} [get_ports {clock_port}]\n"
+        f"set_power_activity -global -activity {toggle_activity}\n"
+        "report_power\n"
+        "exit\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sta_bin, "-no_splash", "-exit", str(tcl_path)],
+        cwd=str(run_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return parse_opensta_power(proc.stdout)
+
+
 def run_openroad_flow(orfs_flow_dir: Union[str, Path], design_config_path: Union[str, Path]) -> subprocess.CompletedProcess:
     """Runs OpenROAD-flow-scripts `make DESIGN_CONFIG=...` with explicit `cwd`."""
     flow_dir = Path(orfs_flow_dir).resolve()

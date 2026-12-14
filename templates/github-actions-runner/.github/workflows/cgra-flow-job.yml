@@ -1,0 +1,151 @@
+name: CGRA-Flow BYO Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_type:
+        description: "Job to run: synthesis (Area/Power) or layout (Synthesis + OpenROAD P&R)"
+        required: true
+        default: "synthesis"
+        type: choice
+        options:
+          - synthesis
+          - layout
+      platform:
+        description: "OpenROAD PDK platform"
+        required: true
+        default: "nangate45"
+        type: choice
+        options:
+          - nangate45
+          - asap7
+          - sky130hd
+      sram_tech_nm:
+        description: "CACTI SRAM technology node in nm (22, 32, 45, 65, 90)"
+        required: true
+        default: "45"
+        type: string
+      arch_json_b64:
+        description: "Base64-encoded CGRA-Flow architecture JSON (leave empty for default 16-bit 2x2)"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  run-cgra-flow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    container:
+      image: ghcr.io/tancheng/cgra-flow:local-web-ui
+      options: --cpus=4
+    steps:
+      - name: Run CGRA-Flow job inside container
+        shell: bash
+        working-directory: /WORK_REPO/CGRA-Flow
+        env:
+          JOB_TYPE: ${{ inputs.job_type }}
+          PLATFORM: ${{ inputs.platform }}
+          SRAM_TECH_NM: ${{ inputs.sram_tech_nm }}
+          ARCH_JSON_B64: ${{ inputs.arch_json_b64 }}
+          NUM_CORES: "4"
+          QT_QPA_PLATFORM: "offscreen"
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          /WORK_REPO/venv/bin/python - <<'PY'
+          import base64, json, os, shutil, time
+          from pathlib import Path
+          from web_ui.portal_backend import PortalBackend
+
+          out_dir = Path(os.environ["GITHUB_WORKSPACE"]) / "out"
+          backend = PortalBackend(Path("/WORK_REPO/CGRA-Flow"))
+
+          arch_b64 = os.environ.get("ARCH_JSON_B64", "").strip()
+          if arch_b64:
+              arch_data = json.loads(base64.b64decode(arch_b64).decode("utf-8"))
+          else:
+              # Explicit default matching the workflow input description: 16-bit 2x2 slim (alu + mem).
+              arch_data = {
+                  "version": 1,
+                  "architecture": {
+                      "name": "Default16BitSlim2x2",
+                      "interTopology": "Mesh",
+                      "multiCgraRows": 1,
+                      "multiCgraColumns": 1,
+                      "vectorLanes": 1,
+                      "dataBitwidth": 16,
+                      "totalSramKb": 256,
+                      "CGRAs": [{
+                          "x": 0, "y": 0, "perCgraRows": 2, "perCgraColumns": 2,
+                          "configMemoryEntries": 8, "sramBanks": 4,
+                          "PEs": [
+                              {"x": x, "y": y, "disabled": False, "tileFunctionalUnits": {"alu": True, "mem": True}}
+                              for y in range(2) for x in range(2)
+                          ],
+                      }],
+                  },
+              }
+          backend.query({
+              "table": "projects",
+              "op": "update",
+              "filters": [{"op": "eq", "col": "id", "val": "local-default"}],
+              "payload": {"data": arch_data},
+          })
+
+          def _run_sync(job_type: str, info: dict | None = None) -> dict:
+              job = backend.query({
+                  "table": "jobs",
+                  "op": "insert",
+                  "payload": {
+                      "project_id": "local-default",
+                      "type": job_type,
+                      "status": "queued",
+                      "info": info or {},
+                  },
+                  "single": True,
+              })
+              while True:
+                  done = backend.query({
+                      "table": "jobs",
+                      "op": "select",
+                      "filters": [{"op": "eq", "col": "id", "val": job["id"]}],
+                      "single": True,
+                  })
+                  if done.get("status") in ("success", "failed", "cancelled"):
+                      break
+                  time.sleep(2.0)
+              if done.get("status") != "success":
+                  raise RuntimeError(f"{job_type} failed: {done.get('error_message')}")
+              return done
+
+          # 1. Generate SVerilog
+          sv_job = _run_sync("verilog-generation")
+          result = {"verilog": sv_job.get("info", {})}
+
+          # 2. Synthesis (CACTI + ORFS Yosys slang + OpenSTA)
+          platform = os.environ.get("PLATFORM", "nangate45")
+          sram_nm = int(os.environ.get("SRAM_TECH_NM", "45"))
+          synth_job = _run_sync("synthesis", {"platform": platform, "sramTechNm": sram_nm})
+          result["synthesis"] = synth_job.get("info", {})
+
+          # 3. Optional Place & Route (reuses 1_synth from step 2)
+          if os.environ.get("JOB_TYPE") == "layout":
+              layout_job = _run_sync("layout", {"platform": platform})
+              result["layout"] = layout_job.get("info", {})
+              reports = Path("/WORK_REPO/CGRA-Flow/tools/OpenROAD-flow-scripts/flow/reports") / platform / "CgraTemplateRTL" / "base"
+              for webp in reports.glob("final_*.webp"):
+                  shutil.copy2(webp, out_dir / webp.name)
+              gds = Path("/WORK_REPO/CGRA-Flow/tools/OpenROAD-flow-scripts/flow/results") / platform / "CgraTemplateRTL" / "base" / "6_final.gds"
+              if gds.is_file():
+                  shutil.copy2(gds, out_dir / gds.name)
+
+          (out_dir / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+          print(json.dumps(result.get("synthesis", {}), indent=2))
+          PY
+
+      - name: Upload CGRA-Flow outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: cgra-flow-${{ inputs.job_type }}-${{ inputs.platform }}
+          path: ${{ github.workspace }}/out/
+          retention-days: 14

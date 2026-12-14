@@ -36,6 +36,45 @@ docker run --rm --platform linux/amd64 \
    - **Place and Route** (right): choose **`nangate45`** (or `asap7` on a ≥64 GB server) and click **RTL → Layout**.
 4. Once finished, switch between the rendered layout tabs directly in the browser (**Full Layout**, **Routing**, **Congestion**, **Clock Tree**, **Placement**, **IR Drop**).
 
+### Verified Platform & Step-by-Step Timings (Local Web UI)
+
+The end-to-end Local Web UI flow was verified on the following laptop environment:
+
+| Parameter | Value |
+|---|---|
+| Host Machine | MacBook Air, Apple M4 (10-core CPU), 32 GB Unified Memory |
+| Host OS | macOS 26.6.2 (Docker Desktop `linux/amd64` via Rosetta emulation) |
+| Docker Limits | `--memory=16g --memory-swap=16g --cpus=6` |
+| Design | 1×1 CGRA, 2×2 tiles, 32-bit datapath, slim FUs (`add` + `mem`), `nangate45` |
+
+> **Tip:** Running `linux/amd64` containers on Apple Silicon uses Rosetta binary translation. On a native x86_64 Linux workstation/server, synthesis and P&R are typically **2–3× faster**.
+
+#### High-Level UI Steps
+
+| Step | UI Action | Observed Time | Peak RAM | Verified Output |
+|---|---|---|---|---|
+| 1 | `docker pull` + container boot | ~1–3 min (pull) / <5 s (boot) | ~0.2 GB | Local UI live at `http://localhost:8080` |
+| 2 | **3. Verification → Generate SVerilog** | **~8 s** (`7.9 s`) | ~0.5 GB | `CgraTemplateRTL__provided__pickled.v` |
+| 3 | **4. Layout → Report Area/Power** (`CACTI` + `mflowgen`/`slang` + `OpenSTA`) | **~22.5 min** (`1349 s`)* | ~1.2 GB | Tiles: `1.3173 mm²` / `634 mW`; SPM: `0.2743 mm²` / `23.0 mW` |
+| 4 | **4. Layout → RTL → Layout** (`nangate45`, full ORFS + 6-view render) | **~198 min** (`3h 18m`) | **11.47 GB** | **0 DRC, 0 antenna, WNS/TNS = 0.00**, all 6 views rendered |
+
+*\*Step 3 overlapped with Step 4 synthesis for ~16 min in our test; standalone runtime is ~12–15 min.*
+
+#### OpenROAD Stage Breakdown (Step 4, 32-bit 2×2 Slim CGRA on `nangate45`)
+
+| ORFS Stage | Elapsed Time | Peak Memory |
+|---|---|---|
+| `1_1_yosys_canonicalize` + `1_2_yosys` + `1_synth` | `25m 30s` | `1.64 GB` |
+| `2_1_floorplan` – `2_4_floorplan_pdn` | `3m 19s` | `1.07 GB` |
+| `3_1_place_gp_skip_io` – `3_5_place_dp` | `23m 00s` | `2.11 GB` |
+| `4_1_cts` (Clock Tree Synthesis) | `10m 38s` | `2.00 GB` |
+| `5_1_grt` (Global Route) | `39m 04s` | `5.09 GB` |
+| `5_2_route` (Detailed Route) | `75m 44s` | **`11.47 GB`** |
+| `5_3_fillcell` + `6_1_fill` + `6_1_merge` + `6_report` (GDSII + 6 `.webp` views) | `18m 11s` | `5.81 GB` |
+| **Total (`RTL → Layout`)** | **`197m 39s`** | **`11.47 GB`** |
+
+> **16-bit vs 32-bit note:** The Local Web UI generates 32-bit `CgraTemplateRTL` (~270k active instances, `11.47 GB` peak RAM, `~3h 18m`). For faster experiments via CLI (Option B below), a 16-bit slim 2×2 CGRA (~128k instances) completes in **`~67 min`** with **`5.64 GB`** peak RAM on the same MacBook Air.
+
 ---
 
 ## 3. Option B: Headless CLI Reproduction (Docker Shell)

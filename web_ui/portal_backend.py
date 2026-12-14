@@ -948,7 +948,11 @@ if {num_cgras} >= 2:
                 self._update_job(job_id, status="running", info={"progress": 40, "stage": "prepare_sv", "timeCost": round(time.time() - t0, 1)})
                 raw_sv = design_v.read_text(encoding="utf-8", errors="replace")
                 mflowgen_rtl.write_text(
-                    re.sub(r"CgraTemplateRTL__.*", "CgraTemplateRTL (", raw_sv),
+                    re.sub(
+                        r"(?m)^(\s*module\s+)CgraTemplateRTL__[A-Za-z0-9_$]+",
+                        r"\1CgraTemplateRTL",
+                        raw_sv,
+                    ),
                     encoding="utf-8",
                 )
                 mf_env["YOSYS_BIN"] = slang_yosys
@@ -961,7 +965,14 @@ if {num_cgras} >= 2:
                 p = subprocess.run([str(sv2v_bin), str(design_v)], capture_output=True, text=True, check=False)
                 if p.returncode != 0 or not p.stdout.strip():
                     raise RuntimeError(f"sv2v conversion failed (rc={p.returncode}): {(p.stderr or p.stdout)[-1500:]}")
-                sv2v_out.write_text(re.sub(r"CgraTemplateRTL__.*", "CgraTemplateRTL (", p.stdout), encoding="utf-8")
+                sv2v_out.write_text(
+                    re.sub(
+                        r"(?m)^(\s*module\s+)CgraTemplateRTL__[A-Za-z0-9_$]+",
+                        r"\1CgraTemplateRTL",
+                        p.stdout,
+                    ),
+                    encoding="utf-8",
+                )
                 shutil.copy2(sv2v_out, mflowgen_rtl)
 
             self._update_job(job_id, status="running", info={"progress": 65, "stage": "mflowgen+yosys", "timeCost": round(time.time() - t0, 1)})

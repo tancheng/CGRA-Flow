@@ -504,6 +504,9 @@ class PortalBackend:
         with self._lock:
             for j in self._db["jobs"]:
                 if j["id"] == job_id:
+                    # Reject stale non-terminal updates once a job has reached a terminal state.
+                    if j.get("status") in ("success", "failed", "cancelled") and status in ("queued", "running"):
+                        return
                     if status is not None:
                         j["status"] = status
                         if status == "running" and not j.get("started_at"):
@@ -756,7 +759,12 @@ opts = {{
     'max_cycles': None,
 }}
 # 1) Always generate single-CGRA CgraTemplateRTL (needed by Synthesis & OpenROAD Layout)
-MeshMultiCgraTemplateRTL_test.test_simplified_multi_cgra(opts, {str(arch_path)!r})
+from VectorCGRA.multi_cgra.arch_parser.ArchParser import ArchParser as _SingleArchParser
+_single_cgra_param = _SingleArchParser({str(arch_path)!r}).get_simplest_cgra_param()
+try:
+    CgraTemplateRTL_test.test_cgra_universal(opts, {str(arch_path)!r}, _single_cgra_param, data_nbits={data_nbits})
+except TypeError:
+    MeshMultiCgraTemplateRTL_test.test_simplified_multi_cgra(opts, {str(arch_path)!r})
 
 # 2) For any Multi-CGRA (>= 2 CGRAs, including 1x2, 2x1, 2x2, hetero) and any configMemSize,
 #    translate MeshMultiCgraTemplateRTL directly without hardcoded 2x2 test packets or fixed 4-bit CtrlAddrType.
@@ -1076,18 +1084,6 @@ if {num_cgras} >= 2:
         uses_slang = bool(
             re.search(r"^\s*(?:export\s+)?SYNTH_HDL_FRONTEND\s*[:?]?=\s*slang\b", mk_text, re.MULTILINE)
         )
-        cfg_path = prepare_openroad_files(
-            self.repo_root,
-            platform_name=platform,
-            constraint_file=sdc_path,
-            config_file=mk_path,
-            module_name="CgraTemplateRTL",
-            verilog_dir=verilog_dir,
-            orfs_flow_dir=orfs_flow,
-            run_sv2v=not uses_slang,
-        )
-        rel_cfg = os.path.relpath(cfg_path, orfs_flow)
-        self._update_job(job_id, status="running", info={"progress": 40, "stage": "openroad_pnr"})
         num_cores = os.environ.get("NUM_CORES", "4")
         orfs_env = {
             **os.environ,
@@ -1109,67 +1105,82 @@ if {num_cgras} >= 2:
             ("1_2_yosys", 45),
             ("1_1_yosys_canonicalize", 42),
         )
-        stop_watch = threading.Event()
 
-        def _watch_orfs_stage() -> None:
-            last_stage = "openroad_pnr"
-            while not stop_watch.wait(5.0):
-                if not logs_dir.is_dir():
-                    continue
-                for prefix, pct in stage_progress:
-                    matched = False
-                    for suffix in (".tmp.log", ".log"):
-                        cand = logs_dir / f"{prefix}{suffix}"
-                        try:
-                            if cand.is_file() and cand.stat().st_mtime >= t0:
-                                matched = True
-                                break
-                        except OSError:
-                            pass
-                    if matched:
-                        if prefix != last_stage:
-                            last_stage = prefix
-                            self._update_job(
-                                job_id,
-                                status="running",
-                                info={"progress": pct, "stage": prefix},
-                            )
-                        break
-
-        watcher = threading.Thread(target=_watch_orfs_stage, daemon=True)
-        watcher.start()
-        try:
-            proc = subprocess.run(
-                ["make", f"DESIGN_CONFIG=./{rel_cfg}", f"NUM_CORES={num_cores}"],
-                cwd=str(orfs_flow),
-                env=orfs_env,
-                capture_output=True,
-                text=True,
-                check=False,
+        with self._synth_lock:
+            cfg_path = prepare_openroad_files(
+                self.repo_root,
+                platform_name=platform,
+                constraint_file=sdc_path,
+                config_file=mk_path,
+                module_name="CgraTemplateRTL",
+                verilog_dir=verilog_dir,
+                orfs_flow_dir=orfs_flow,
+                run_sv2v=not uses_slang,
             )
-        finally:
-            stop_watch.set()
-            watcher.join(timeout=1.0)
-        if proc.returncode != 0:
-            raise RuntimeError((proc.stderr or proc.stdout)[-2000:] or "OpenROAD layout failed")
+            rel_cfg = os.path.relpath(cfg_path, orfs_flow)
+            self._update_job(job_id, status="running", info={"progress": 40, "stage": "openroad_pnr"})
+            run_t0 = time.time()
+            stop_watch = threading.Event()
 
-        reports_dir = orfs_flow / "reports" / platform / "CgraTemplateRTL" / "base"
-        layout_views = (
-            ("all", "final_all.webp"),
-            ("routing", "final_routing.webp"),
-            ("congestion", "final_congestion.webp"),
-            ("clocks", "final_clocks.webp"),
-            ("placement", "final_placement.webp"),
-            ("ir_drop", "final_ir_drop.webp"),
-        )
-        images: dict[str, str] = {}
-        for view_key, filename in layout_views:
-            img_path = reports_dir / filename
-            if img_path.is_file():
-                images[view_key] = self._store_artifact(
-                    "layout-images", f"{job_id}/{filename}", img_path.read_bytes()
+            def _watch_orfs_stage() -> None:
+                last_stage = "openroad_pnr"
+                while not stop_watch.wait(5.0):
+                    if not logs_dir.is_dir():
+                        continue
+                    for prefix, pct in stage_progress:
+                        matched = False
+                        for suffix in (".tmp.log", ".log"):
+                            cand = logs_dir / f"{prefix}{suffix}"
+                            try:
+                                if cand.is_file() and cand.stat().st_mtime >= run_t0:
+                                    matched = True
+                                    break
+                            except OSError:
+                                pass
+                        if matched:
+                            if prefix != last_stage:
+                                last_stage = prefix
+                                self._update_job(
+                                    job_id,
+                                    status="running",
+                                    info={"progress": pct, "stage": prefix},
+                                )
+                            break
+
+            watcher = threading.Thread(target=_watch_orfs_stage, daemon=True)
+            watcher.start()
+            try:
+                proc = subprocess.run(
+                    ["make", f"DESIGN_CONFIG=./{rel_cfg}", f"NUM_CORES={num_cores}"],
+                    cwd=str(orfs_flow),
+                    env=orfs_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
                 )
-        img_url = images.get("all") or next(iter(images.values()), None)
+            finally:
+                stop_watch.set()
+                watcher.join()
+            if proc.returncode != 0:
+                raise RuntimeError((proc.stderr or proc.stdout)[-2000:] or "OpenROAD layout failed")
+
+            reports_dir = orfs_flow / "reports" / platform / "CgraTemplateRTL" / "base"
+            layout_views = (
+                ("all", "final_all.webp"),
+                ("routing", "final_routing.webp"),
+                ("congestion", "final_congestion.webp"),
+                ("clocks", "final_clocks.webp"),
+                ("placement", "final_placement.webp"),
+                ("ir_drop", "final_ir_drop.webp"),
+            )
+            images: dict[str, str] = {}
+            for view_key, filename in layout_views:
+                img_path = reports_dir / filename
+                if img_path.is_file():
+                    images[view_key] = self._store_artifact(
+                        "layout-images", f"{job_id}/{filename}", img_path.read_bytes()
+                    )
+            img_url = images.get("all") or next(iter(images.values()), None)
 
         self._update_job(
             job_id,

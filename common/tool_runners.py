@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional, Sequence, Union
@@ -79,7 +80,6 @@ def run_cacti_estimation(
     """Generates a temporary Cacti config and runs Cacti without mutating global CWD."""
     cacti_dir = Path(repo_root).resolve() / "tools" / "cacti"
     template_path = cacti_dir / "spm_template.cfg"
-    temp_cfg = cacti_dir / "spm_temp.cfg"
 
     cfg_text = template_path.read_text(encoding="utf-8")
     cfg_text = (
@@ -94,15 +94,21 @@ def run_cacti_estimation(
             f"-technology (u) {snapped:.3f}",
             cfg_text,
         )
-    temp_cfg.write_text(cfg_text, encoding="utf-8")
 
-    proc = subprocess.run(
-        [str(cacti_dir / "cacti"), "-infile", str(temp_cfg)],
-        cwd=str(cacti_dir),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    fd, tmp_name = tempfile.mkstemp(prefix="spm_", suffix=".cfg", dir=str(cacti_dir))
+    temp_cfg = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(cfg_text)
+        proc = subprocess.run(
+            [str(cacti_dir / "cacti"), "-infile", str(temp_cfg)],
+            cwd=str(cacti_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        temp_cfg.unlink(missing_ok=True)
     return parse_cacti_output(proc.stdout)
 
 
@@ -322,11 +328,28 @@ def run_opensta_power_estimation(
     run_dir = Path(work_dir).resolve() if work_dir else netlist.parent
     tcl_path = run_dir / "opensta_power.tcl"
     read_lib_cmds = "".join(f'read_liberty "{lib}"\n' for lib in liberties)
+
+    # Convert clock_period_ns into the time_unit declared by the first Liberty
+    # library (e.g. ASAP7 declares `time_unit : "1ps"` -> 2 ns == 2000 ps;
+    # nangate45 declares `1ns` -> 2 ns == 2.0).
+    period_in_lib_units = clock_period_ns
+    try:
+        header = liberties[0].read_text(encoding="utf-8", errors="replace")[:8192]
+        m_unit = re.search(r'time_unit\s*:\s*"(\d+(?:\.\d+)?)\s*(ps|ns|us)"', header)
+        if m_unit:
+            scale = float(m_unit.group(1))
+            unit = m_unit.group(2)
+            unit_ns = {"ps": 1e-3, "ns": 1.0, "us": 1e3}[unit] * scale
+            if unit_ns > 0:
+                period_in_lib_units = clock_period_ns / unit_ns
+    except OSError:
+        pass
+
     tcl_path.write_text(
         f"{read_lib_cmds}"
         f'read_verilog "{netlist}"\n'
         f"link_design {design_name}\n"
-        f"create_clock -name core_clock -period {clock_period_ns} [get_ports {clock_port}]\n"
+        f"create_clock -name core_clock -period {period_in_lib_units:g} [get_ports {clock_port}]\n"
         f"set_power_activity -global -activity {toggle_activity}\n"
         "report_power\n"
         "exit\n",

@@ -889,22 +889,27 @@ if {num_cgras} >= 2:
         job_id = job["id"]
         pytest_bin = shutil.which("pytest") or str(Path(sys.executable).parent / "pytest")
         test_targets = [
-            ("CGRA Param Unit Tests", [pytest_bin, "test/test_cgra_param.py", "-v", "--tb=short"]),
-            ("Arch YAML Bridge Tests", [pytest_bin, "test/test_arch_yaml.py", "-v", "--tb=short"]),
-            ("Neura Compiler Tests", [pytest_bin, "test/test_neura_compiler.py", "-v", "--tb=short"]),
-            ("VectorCGRA Multi-CGRA RTL", [pytest_bin, "VectorCGRA/multi_cgra/test/MeshMultiCgraTemplateRTL_test.py", "-v", "--tb=short"]),
+            ("test/test_cgra_param.py", "CGRA Param Unit Tests", [pytest_bin, "test/test_cgra_param.py", "-v", "--tb=short"]),
+            ("test/test_arch_yaml.py", "Arch YAML Bridge Tests", [pytest_bin, "test/test_arch_yaml.py", "-v", "--tb=short"]),
+            ("test/test_neura_compiler.py", "Neura Compiler Tests", [pytest_bin, "test/test_neura_compiler.py", "-v", "--tb=short"]),
+            ("VectorCGRA/multi_cgra/test/MeshMultiCgraTemplateRTL_test.py", "VectorCGRA Multi-CGRA RTL", [pytest_bin, "VectorCGRA/multi_cgra/test/MeshMultiCgraTemplateRTL_test.py", "-v", "--tb=short"]),
         ]
-        cases = [{"name": name, "status": "pending", "output": ""} for name, _ in test_targets]
+        cases = [
+            {"file": test_file, "label": label, "name": label, "status": "pending", "durationMs": None, "output": ""}
+            for test_file, label, _ in test_targets
+        ]
         self._update_job(job_id, status="running", info={"cases": cases, "total": len(cases), "completed": 0})
 
         completed = 0
         any_failed = False
-        for idx, (name, cmd) in enumerate(test_targets):
+        for idx, (_test_file, _label, cmd) in enumerate(test_targets):
             cases[idx]["status"] = "running"
             self._update_job(job_id, status="running", info={"cases": list(cases), "total": len(cases), "completed": completed})
+            t_case = time.time()
             proc = subprocess.run(cmd, cwd=str(self.repo_root), capture_output=True, text=True, check=False)
             passed = proc.returncode == 0
-            cases[idx]["status"] = "passed" if passed else "failed"
+            cases[idx]["status"] = "pass" if passed else "fail"
+            cases[idx]["durationMs"] = int(round((time.time() - t_case) * 1000))
             cases[idx]["output"] = (proc.stdout + "\n" + proc.stderr)[-4000:]
             if not passed:
                 any_failed = True

@@ -41,6 +41,7 @@ jobs:
     steps:
       - name: Run CGRA-Flow job inside container
         shell: bash
+        working-directory: /WORK_REPO/CGRA-Flow
         env:
           JOB_TYPE: ${{ inputs.job_type }}
           PLATFORM: ${{ inputs.platform }}
@@ -62,12 +63,34 @@ jobs:
           arch_b64 = os.environ.get("ARCH_JSON_B64", "").strip()
           if arch_b64:
               arch_data = json.loads(base64.b64decode(arch_b64).decode("utf-8"))
-              backend.query({
-                  "table": "projects",
-                  "op": "update",
-                  "filters": [{"op": "eq", "col": "id", "val": "local-default"}],
-                  "payload": {"data": arch_data},
-              })
+          else:
+              # Explicit default matching the workflow input description: 16-bit 2x2 slim (alu + mem).
+              arch_data = {
+                  "version": 1,
+                  "architecture": {
+                      "name": "Default16BitSlim2x2",
+                      "interTopology": "Mesh",
+                      "multiCgraRows": 1,
+                      "multiCgraColumns": 1,
+                      "vectorLanes": 1,
+                      "dataBitwidth": 16,
+                      "totalSramKb": 256,
+                      "CGRAs": [{
+                          "x": 0, "y": 0, "perCgraRows": 2, "perCgraColumns": 2,
+                          "configMemoryEntries": 8, "sramBanks": 4,
+                          "PEs": [
+                              {"x": x, "y": y, "disabled": False, "tileFunctionalUnits": {"alu": True, "mem": True}}
+                              for y in range(2) for x in range(2)
+                          ],
+                      }],
+                  },
+              }
+          backend.query({
+              "table": "projects",
+              "op": "update",
+              "filters": [{"op": "eq", "col": "id", "val": "local-default"}],
+              "payload": {"data": arch_data},
+          })
 
           def _run_sync(job_type: str, info: dict | None = None) -> dict:
               job = backend.query({

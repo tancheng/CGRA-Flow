@@ -32,7 +32,7 @@ docker run --rm --platform linux/amd64 \
 1. Open **http://localhost:8080** in your browser.
 2. In **Design**, configure a single CGRA (e.g., 2×2 tiles; for a 16 GB laptop, keep FU types slim such as `add` + `mem`) and click **Generate SVerilog**.
 3. Open the **Layout** tab:
-   - **Report Area/Power** (left): runs **CACTI** (SPM area/power), **mflowgen + Yosys (`slang`)** (tile area), and **OpenSTA** (tile logic power).
+   - **Report Area/Power** (left): runs **CACTI** (SPM area/power), **ORFS `make synth` / Yosys (`slang`)** (tile area), and **OpenSTA** (tile logic power).
    - **Place and Route** (right): choose **`nangate45`** (or `asap7` on a ≥64 GB server) and click **RTL → Layout**.
 4. Once finished, switch between the rendered layout tabs directly in the browser (**Full Layout**, **Routing**, **Congestion**, **Clock Tree**, **Placement**, **IR Drop**).
 
@@ -55,7 +55,7 @@ The end-to-end Local Web UI flow was verified on the following laptop environmen
 |---|---|---|---|---|
 | 1 | `docker pull` + container boot | ~1–3 min (pull) / <5 s (boot) | ~0.2 GB | Local UI live at `http://localhost:8080` |
 | 2 | **3. Verification → Generate SVerilog** | **~8 s** (`7.9 s`) | ~0.5 GB | `CgraTemplateRTL__provided__pickled.v` |
-| 3 | **4. Layout → Report Area/Power** (`CACTI` + `mflowgen`/`slang` + `OpenSTA`) | **~22.5 min** (`1349 s`)* | ~1.2 GB | Tiles: `1.3173 mm²` / `634 mW`; SPM: `0.2743 mm²` / `23.0 mW` |
+| 3 | **4. Layout → Report Area/Power** (`CACTI` + `ORFS make synth`/`slang` + `OpenSTA`) | **~22.5 min** (`1349 s`)* | ~1.2 GB | Tiles: `1.3173 mm²` / `634 mW`; SPM: `0.2743 mm²` / `23.0 mW` |
 | 4 | **4. Layout → RTL → Layout** (`nangate45`, full ORFS + 6-view render) | **~198 min** (`3h 18m`) | **11.47 GB** | **0 DRC, 0 antenna, WNS/TNS = 0.00**, all 6 views rendered |
 
 *\*Step 3 overlapped with Step 4 synthesis for ~16 min in our test; standalone runtime is ~12–15 min.*

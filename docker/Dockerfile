@@ -52,15 +52,7 @@ RUN python3.11 -m venv /WORK_REPO/venv \
     && source /WORK_REPO/venv/bin/activate \
     && pip3 install --no-cache-dir py==1.11.0 wheel py-markdown-table pillow customtkinter PyYAML "lit==18.1.8" requests \
     && pip3 install --no-cache-dir -U git+https://github.com/tancheng/pymtl3.1@yo-struct-list-fix \
-    && cd /WORK_REPO/CGRA-Flow/tools/mflowgen && pip3 install -e . \
     && rm -rf /root/.cache/pip
-
-# Final Build Step for mflowgen
-RUN source /WORK_REPO/venv/bin/activate && \
-    cd /WORK_REPO/CGRA-Flow/tools/mflowgen && \
-    mkdir -p build && cd build && \
-    mflowgen run --design ../designs/GcdUnit && \
-    make 3
 
 # Download and extract pre-built LLVM.
 RUN cd /WORK_REPO \

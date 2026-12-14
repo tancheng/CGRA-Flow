@@ -74,23 +74,6 @@ jobs:
         source ${HOME}/venv/bin/activate
         pytest .. -v --tb=short
         
-        
-    - name: Install dependencies for mflowgen
-      run: |
-        sudo apt-get install -y yosys
-        
-    - name: Build for mflowgen
-      working-directory: ${{github.workspace}}/tools/mflowgen
-      run: |
-        pip install -e .
-    
-    - name: Test for mflowgen
-      working-directory: ${{github.workspace}}/tools/mflowgen
-      run: |
-        mkdir build && cd build
-        mflowgen run --design ../designs/GcdUnit
-        make 3
-      
     - name: Build for cacti
       working-directory: ${{github.workspace}}/tools/cacti
       run: make

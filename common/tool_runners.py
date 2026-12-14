@@ -51,7 +51,7 @@ def parse_cacti_output(output: str) -> Optional[CactiResult]:
 
 
 def parse_yosys_area(output: str) -> Optional[float]:
-    """Parses chip area (converted to mm^2) from mflowgen/Yosys stdout."""
+    """Parses chip area (converted to mm^2) from ORFS/Yosys stdout."""
     marker = "Chip area for top module '\\CgraTemplateRTL': "
     if marker not in output:
         return None

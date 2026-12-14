@@ -7,7 +7,7 @@ Supported Portal job types:
   - `mapping`             : Neura compiler (`mlir-neura-opt`) + DFG JSON + instructions JSON
   - `verilog-generation`  : VectorCGRA PyMTL3 SystemVerilog translation
   - `run_tests`           : VectorCGRA pytest verification suite
-  - `synthesis`           : CACTI SPM area/power + sv2v + mflowgen + Yosys tile area
+  - `synthesis`           : CACTI SPM area/power + ORFS `make synth` (Yosys slang) + OpenSTA tile power
   - `layout`              : OpenROAD-flow-scripts RTL -> Layout (`final_all.webp`)
 """
 

@@ -7,9 +7,6 @@
 [submodule "mlir-cgra"]
 	path = mlir-cgra
 	url = https://github.com/tancheng/mlir-cgra.git
-[submodule "tools/mflowgen"]
-	path = tools/mflowgen
-	url = https://github.com/tancheng/mflowgen.git
 [submodule "tools/sv2v"]
 	path = tools/sv2v
 	url = https://github.com/zachjs/sv2v.git

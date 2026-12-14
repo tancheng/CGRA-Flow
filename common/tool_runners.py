@@ -194,12 +194,16 @@ def prepare_openroad_files(
                 )
                 sv2v_converted = True
 
-        # Standardize top module name while preserving line breaks.
+        # Standardize top module name while preserving line breaks and port-list
+        # formatting: PyMTL3 SystemVerilog puts `(` on the next line
+        # (`module CgraTemplateRTL__...\n(`), whereas sv2v keeps `(` on the same
+        # line (`module CgraTemplateRTL__... (`).
         standardized_lines: list[str] = []
+        module_ident_re = re.compile(rf"\b{re.escape(module_name)}__[A-Za-z0-9_$]+")
         with design_v.open("r", encoding="utf-8") as fh:
             for line in fh:
                 if module_name in line and line.lstrip().startswith("module "):
-                    standardized_lines.append(f"module {module_name} (\n")
+                    standardized_lines.append(module_ident_re.sub(module_name, line, count=1))
                 else:
                     standardized_lines.append(line)
         (v_dir / f"{module_name}.v").write_text("".join(standardized_lines), encoding="utf-8")

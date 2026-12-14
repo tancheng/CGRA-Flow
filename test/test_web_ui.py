@@ -257,6 +257,24 @@ def test_tool_runners_cacti_yosys_and_openroad(tmp_path: Path):
     assert copied_v.startswith("module CgraTemplateRTL (\n  input logic clk\n")
     assert dst_cfg.read_text(encoding="utf-8").splitlines()[0] == "export PLATFORM         = asap7"
 
+    # PyMTL3 SystemVerilog places `(` on the line after `module CgraTemplateRTL__...`;
+    # renaming must not inject a duplicate `(`.
+    (v_dir / "design.v").write_text(
+        "module CgraTemplateRTL__abc123\n(\n  input logic clk\n);\nendmodule\n",
+        encoding="utf-8",
+    )
+    prepare_openroad_files(
+        tmp_path,
+        platform_name="nangate45",
+        constraint_file=sdc,
+        config_file=cfg,
+        verilog_dir=v_dir,
+        orfs_flow_dir=orfs_dir,
+        run_sv2v=False,
+    )
+    copied_sv = (orfs_dir / "designs" / "src" / "CgraTemplateRTL" / "CgraTemplateRTL.v").read_text(encoding="utf-8")
+    assert copied_sv.startswith("module CgraTemplateRTL\n(\n  input logic clk\n")
+
     # When run_sv2v=True is requested but sv2v is missing, keep slang intact.
     cfg_slang = tmp_path / "config_slang.mk"
     cfg_slang.write_text(

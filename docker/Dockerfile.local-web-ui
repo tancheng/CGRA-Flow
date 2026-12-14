@@ -27,6 +27,8 @@ COPY tools/rtl2layout.sh /WORK_REPO/CGRA-Flow/tools/rtl2layout.sh
 COPY tools/build_dataflow.sh /WORK_REPO/CGRA-Flow/tools/build_dataflow.sh
 COPY docker/config.mk /WORK_REPO/CGRA-Flow/docker/config.mk
 COPY docker/constraint.sdc /WORK_REPO/CGRA-Flow/docker/constraint.sdc
+RUN git -C /WORK_REPO/CGRA-Flow/tools/mflowgen fetch --depth 1 origin master \
+    && git -C /WORK_REPO/CGRA-Flow/tools/mflowgen checkout --force FETCH_HEAD
 RUN rm -rf /WORK_REPO/CGRA-Flow/Rtl2Layout.sh /WORK_REPO/CGRA-Flow/scripts
 
 EXPOSE 8080

@@ -109,6 +109,7 @@ def run_cacti_estimation(
         )
     finally:
         temp_cfg.unlink(missing_ok=True)
+        Path(f"{temp_cfg}.out").unlink(missing_ok=True)
     return parse_cacti_output(proc.stdout)
 
 
@@ -246,7 +247,7 @@ def prepare_openroad_files(
                     return
             except OSError:
                 pass
-        shutil.copy2(src, dst)
+        shutil.copyfile(src, dst)
 
     src_dst_dir = orfs_dir / "designs" / "src" / module_name
     cfg_dst_dir = orfs_dir / "designs" / platform_name / module_name
@@ -331,19 +332,26 @@ def run_opensta_power_estimation(
 
     # Convert clock_period_ns into the time_unit declared by the first Liberty
     # library (e.g. ASAP7 declares `time_unit : "1ps"` -> 2 ns == 2000 ps;
-    # nangate45 declares `1ns` -> 2 ns == 2.0).
-    period_in_lib_units = clock_period_ns
+    # nangate45 declares `1ns` -> 2 ns == 2.0). Scan line-by-line so long
+    # license/comment headers never hide `time_unit`.
+    period_in_lib_units: Optional[float] = None
     try:
-        header = liberties[0].read_text(encoding="utf-8", errors="replace")[:8192]
-        m_unit = re.search(r'time_unit\s*:\s*"(\d+(?:\.\d+)?)\s*(ps|ns|us)"', header)
-        if m_unit:
-            scale = float(m_unit.group(1))
-            unit = m_unit.group(2)
-            unit_ns = {"ps": 1e-3, "ns": 1.0, "us": 1e3}[unit] * scale
-            if unit_ns > 0:
-                period_in_lib_units = clock_period_ns / unit_ns
+        with liberties[0].open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m_unit = re.search(r'time_unit\s*:\s*"(\d+(?:\.\d+)?)\s*(ps|ns|us)"', line)
+                if m_unit:
+                    scale = float(m_unit.group(1))
+                    unit = m_unit.group(2)
+                    unit_ns = {"ps": 1e-3, "ns": 1.0, "us": 1e3}[unit] * scale
+                    if unit_ns > 0:
+                        period_in_lib_units = clock_period_ns / unit_ns
+                    break
+                if re.match(r"^\s*cell\s*\(", line):
+                    break
     except OSError:
-        pass
+        return None
+    if period_in_lib_units is None:
+        return None
 
     tcl_path.write_text(
         f"{read_lib_cmds}"

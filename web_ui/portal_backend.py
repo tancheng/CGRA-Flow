@@ -724,6 +724,11 @@ class PortalBackend:
         mc_rows = int(mc_def.get("rows", 1))
         mc_cols = int(mc_def.get("columns", 1))
         num_cgras = mc_rows * mc_cols
+        if mc_rows > mc_cols:
+            raise ValueError(
+                f"VectorCGRA requires Multi-CGRA rows <= columns (got {mc_rows}x{mc_cols}). "
+                f"Please use {mc_cols}x{mc_rows} instead."
+            )
 
         helper = f"""
 import os, sys
@@ -948,6 +953,12 @@ if {num_cgras} >= 2:
         spm_area = round(cacti.spm_area_mm2, 6) if cacti else None
 
         orfs_flow = self.repo_root / "tools" / "OpenROAD-flow-scripts" / "flow"
+        if not (orfs_flow / "Makefile").is_file():
+            raise FileNotFoundError(
+                f"OpenROAD-flow-scripts Makefile not found at {orfs_flow / 'Makefile'}. "
+                "Install OpenROAD-flow-scripts under tools/OpenROAD-flow-scripts or run inside "
+                "ghcr.io/tancheng/cgra-flow:local-web-ui."
+            )
         sdc_path = self.repo_root / "docker" / "constraint.sdc"
         mk_path = self.repo_root / "docker" / "config.mk"
         mk_text = mk_path.read_text(encoding="utf-8", errors="replace")

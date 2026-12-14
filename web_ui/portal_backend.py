@@ -713,20 +713,14 @@ class PortalBackend:
         dump_yaml(arch_dict, arch_path)
 
         mc_def = arch_dict.get("multi_cgra_defaults") or {}
-        data_nbits = int((mc_def.get("memory") or {}).get("data bitwidth", 32))
-        if data_nbits != 32:
+        data_nbits = int((mc_def.get("memory") or {}).get("data bitwidth", 16))
+        if data_nbits not in (8, 16, 32):
             raise ValueError(
-                f"VectorCGRA SVerilog translation with IEEE-754 single-precision FUs requires dataBitwidth = 32 (current design has {data_nbits})."
+                f"Unsupported dataBitwidth = {data_nbits}. Supported values are 8, 16, or 32."
             )
         mc_rows = int(mc_def.get("rows", 1))
         mc_cols = int(mc_def.get("columns", 1))
         num_cgras = mc_rows * mc_cols
-        if num_cgras > 1 and (mc_rows < 2 or mc_cols < 2):
-            raise ValueError(
-                f"VectorCGRA MeshNetworkRTL requires both Multi-CGRA rows >= 2 and columns >= 2 "
-                f"(current design is {mc_rows}x{mc_cols}; PyOCN does not support 1D meshes). "
-                "Please use 1x1 or at least 2x2."
-            )
 
         helper = f"""
 import os, sys
@@ -780,6 +774,8 @@ if {num_cgras} >= 2:
     from VectorCGRA.fu.single.MemUnitRTL import MemUnitRTL
     from VectorCGRA.fu.single.SelRTL import SelRTL
     from VectorCGRA.fu.single.RetRTL import RetRTL
+    from VectorCGRA.fu.float.FpAddRTL import FpAddRTL
+    from VectorCGRA.fu.float.FpMulRTL import FpMulRTL
     from VectorCGRA.fu.triple.ThreeMulAdderShifterRTL import ThreeMulAdderShifterRTL
     from VectorCGRA.fu.double.SeqMulAdderRTL import SeqMulAdderRTL
     from VectorCGRA.fu.vector.VectorMulComboRTL import VectorMulComboRTL
@@ -799,13 +795,13 @@ if {num_cgras} >= 2:
     per_cgra_data_size = data_mem_size_global // n_cgras
     controller2addr_map = {{i: [i * per_cgra_data_size, (i + 1) * per_cgra_data_size - 1] for i in range(n_cgras)}}
 
-    DataType = mk_data(32, 1)
+    DataType = mk_data({data_nbits}, 1)
     DataAddrType = mk_bits(clog2(data_mem_size_global))
     CtrlType = mk_ctrl(4, 2, 8, 8, 16)
     CtrlAddrType = mk_bits(clog2(ctrl_mem_size))
     CgraPayloadType = mk_cgra_payload(DataType, DataAddrType, CtrlType, CtrlAddrType)
     IntraCgraPktType = mk_intra_cgra_pkt(mc.cols, mc.rows, num_tiles, CgraPayloadType)
-    FuList = [AdderRTL, MulRTL, LogicRTL, ShifterRTL, PhiRTL, CompRTL, GrantRTL, MemUnitRTL, SelRTL, RetRTL, SeqMulAdderRTL, VectorMulComboRTL, VectorAdderComboRTL]
+    FuList = [AdderRTL, MulRTL, LogicRTL, ShifterRTL, PhiRTL, CompRTL, GrantRTL, MemUnitRTL, SelRTL, RetRTL, FpAddRTL, FpMulRTL, SeqMulAdderRTL, VectorMulComboRTL, VectorAdderComboRTL]
 
     id2validTiles = {{i: c.getValidTiles() for i, c in enumerate(cgras_flat)}}
     id2validLinks = {{i: c.getValidLinks() for i, c in enumerate(cgras_flat)}}
@@ -885,9 +881,35 @@ if {num_cgras} >= 2:
             error_message="One or more test suites failed." if any_failed else None,
         )
 
+    @staticmethod
+    def _default_sram_tech_nm(platform: str) -> int:
+        return {"nangate45": 45, "asap7": 22, "sky130hd": 90}.get(platform, 45)
+
+    @staticmethod
+    def _platform_liberty_files(orfs_flow: Path, platform: str) -> list[Path]:
+        lib_dir = orfs_flow / "platforms" / platform / "lib"
+        if platform == "nangate45":
+            typical = lib_dir / "NangateOpenCellLibrary_typical.lib"
+            return [typical] if typical.is_file() else []
+        if platform == "asap7":
+            nldm = lib_dir / "NLDM"
+            if nldm.is_dir():
+                return sorted(p for p in nldm.glob("*_RVT_TT_nldm_*.lib") if p.is_file())
+        if lib_dir.is_dir():
+            return sorted(p for p in lib_dir.glob("*.lib") if p.is_file())
+        return []
+
     def _run_synthesis(self, job: dict[str, Any], proj: dict[str, Any]) -> None:
         job_id = job["id"]
         t0 = time.time()
+        jinfo = job.get("info") or {}
+        platform = _safe_id(jinfo.get("platform") or "nangate45", "nangate45")
+        raw_sram_nm = jinfo.get("sramTechNm")
+        try:
+            sram_tech_nm = int(raw_sram_nm) if raw_sram_nm is not None else self._default_sram_tech_nm(platform)
+        except (TypeError, ValueError):
+            sram_tech_nm = self._default_sram_tech_nm(platform)
+
         arch_wrapper = _get_project_arch(proj)
         arch = arch_wrapper.get("architecture", arch_wrapper) if isinstance(arch_wrapper, dict) else {}
         cgras = arch.get("CGRAs") or [{}]
@@ -902,99 +924,80 @@ if {num_cgras} >= 2:
                 "No generated SVerilog found for this project. Run 'Generate SVerilog' first."
             )
 
-        self._update_job(job_id, status="running", info={"progress": 15, "stage": "cacti"})
-        cacti = run_cacti_estimation(self.repo_root, spm_size_kb=spm_kb, read_ports=rows, write_ports=rows)
+        self._update_job(
+            job_id,
+            status="running",
+            info={"progress": 15, "stage": "cacti", "platform": platform, "sramTechNm": sram_tech_nm},
+        )
+        cacti = run_cacti_estimation(
+            self.repo_root,
+            spm_size_kb=spm_kb,
+            read_ports=rows,
+            write_ports=rows,
+            tech_um=sram_tech_nm / 1000.0,
+        )
         spm_power = round(cacti.spm_power_mw, 4) if cacti else None
         spm_area = round(cacti.spm_area_mm2, 6) if cacti else None
 
-        def _find_slang_yosys() -> Optional[str]:
-            candidates: list[str] = []
-            if os.environ.get("YOSYS_BIN"):
-                candidates.append(os.environ["YOSYS_BIN"])
-            found = shutil.which("yosys")
-            if found:
-                candidates.append(found)
-            orfs_yosys = "/OpenROAD-flow-scripts/tools/install/yosys/bin/yosys"
-            if os.path.isfile(orfs_yosys):
-                candidates.append(orfs_yosys)
-            for ybin in candidates:
-                chk = subprocess.run(
-                    [ybin, "-m", "slang", "-p", "help read_slang"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if chk.returncode == 0:
-                    return ybin
-            return None
-
-        mflowgen_rtl = self.repo_root / "tools" / "mflowgen" / "designs" / "cgra" / "rtl" / "outputs" / "design.v"
-        if not mflowgen_rtl.parent.is_dir():
-            raise FileNotFoundError(f"mflowgen CGRA design directory not found: {mflowgen_rtl.parent}")
+        orfs_flow = self.repo_root / "tools" / "OpenROAD-flow-scripts" / "flow"
+        sdc_path = self.repo_root / "docker" / "constraint.sdc"
+        mk_path = self.repo_root / "docker" / "config.mk"
+        mk_text = mk_path.read_text(encoding="utf-8", errors="replace")
+        uses_slang = bool(
+            re.search(r"^\s*(?:export\s+)?SYNTH_HDL_FRONTEND\s*[:?]?=\s*slang\b", mk_text, re.MULTILINE)
+        )
+        num_cores = os.environ.get("NUM_CORES", "4")
 
         with self._synth_lock:
-            mflowgen_yosys_cfg = (
-                self.repo_root / "tools" / "mflowgen" / "steps" / "open-yosys-synthesis" / "configure.yml"
+            self._update_job(
+                job_id,
+                status="running",
+                info={
+                    "progress": 35,
+                    "stage": "prepare_orfs",
+                    "platform": platform,
+                    "sramTechNm": sram_tech_nm,
+                    "timeCost": round(time.time() - t0, 1),
+                },
             )
-            mflowgen_supports_slang = (
-                mflowgen_yosys_cfg.is_file()
-                and "synth_slang.ys" in mflowgen_yosys_cfg.read_text(encoding="utf-8", errors="replace")
+            cfg_path = prepare_openroad_files(
+                self.repo_root,
+                platform_name=platform,
+                constraint_file=sdc_path,
+                config_file=mk_path,
+                module_name="CgraTemplateRTL",
+                verilog_dir=verilog_dir,
+                orfs_flow_dir=orfs_flow,
+                run_sv2v=not uses_slang,
             )
-            slang_yosys = _find_slang_yosys() if mflowgen_supports_slang else None
-            mf_env = dict(os.environ)
-            if slang_yosys:
-                # Feed SystemVerilog directly to mflowgen + Yosys slang frontend
-                # (skipping sv2v avoids ~4x mux gate-count bloat).
-                self._update_job(job_id, status="running", info={"progress": 40, "stage": "prepare_sv", "timeCost": round(time.time() - t0, 1)})
-                raw_sv = design_v.read_text(encoding="utf-8", errors="replace")
-                mflowgen_rtl.write_text(
-                    re.sub(
-                        r"(?m)^(\s*module\s+)CgraTemplateRTL__[A-Za-z0-9_$]+",
-                        r"\1CgraTemplateRTL",
-                        raw_sv,
-                    ),
-                    encoding="utf-8",
-                )
-                mf_env["YOSYS_BIN"] = slang_yosys
-            else:
-                self._update_job(job_id, status="running", info={"progress": 40, "stage": "sv2v", "timeCost": round(time.time() - t0, 1)})
-                sv2v_bin = self.repo_root / "tools" / "sv2v" / "bin" / "sv2v"
-                if not sv2v_bin.is_file():
-                    raise FileNotFoundError(f"sv2v binary not found at {sv2v_bin}")
-                sv2v_out = verilog_dir / "design_sv2v.v"
-                p = subprocess.run([str(sv2v_bin), str(design_v)], capture_output=True, text=True, check=False)
-                if p.returncode != 0 or not p.stdout.strip():
-                    raise RuntimeError(f"sv2v conversion failed (rc={p.returncode}): {(p.stderr or p.stdout)[-1500:]}")
-                sv2v_out.write_text(
-                    re.sub(
-                        r"(?m)^(\s*module\s+)CgraTemplateRTL__[A-Za-z0-9_$]+",
-                        r"\1CgraTemplateRTL",
-                        p.stdout,
-                    ),
-                    encoding="utf-8",
-                )
-                shutil.copy2(sv2v_out, mflowgen_rtl)
+            rel_cfg = os.path.relpath(cfg_path, orfs_flow)
 
-            self._update_job(job_id, status="running", info={"progress": 65, "stage": "mflowgen+yosys", "timeCost": round(time.time() - t0, 1)})
-            mf_build = self.repo_root / "tools" / "mflowgen" / "build"
-            if mf_build.exists():
-                shutil.rmtree(mf_build)
-            mf_build.mkdir(parents=True, exist_ok=True)
-            mf_bin = shutil.which("mflowgen") or str(Path(sys.executable).parent / "mflowgen")
-
-            for step_cmd in (
-                [mf_bin, "run", "--design", "../designs/cgra"],
-                ["make", "2"],
-                ["make", "3"],
-            ):
-                sp = subprocess.run(step_cmd, cwd=str(mf_build), env=mf_env, capture_output=True, text=True, check=False)
-                if sp.returncode != 0:
-                    raise RuntimeError(
-                        f"Synthesis step `{' '.join(step_cmd)}` failed (rc={sp.returncode}): {(sp.stderr or sp.stdout)[-1500:]}"
-                    )
+            self._update_job(
+                job_id,
+                status="running",
+                info={
+                    "progress": 55,
+                    "stage": "yosys_synth",
+                    "platform": platform,
+                    "sramTechNm": sram_tech_nm,
+                    "timeCost": round(time.time() - t0, 1),
+                },
+            )
+            sp = subprocess.run(
+                ["make", f"DESIGN_CONFIG=./{rel_cfg}", f"NUM_CORES={num_cores}", "synth"],
+                cwd=str(orfs_flow),
+                env=dict(os.environ),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if sp.returncode != 0:
+                raise RuntimeError(
+                    f"ORFS Yosys synthesis failed (rc={sp.returncode}): {(sp.stderr or sp.stdout)[-1500:]}"
+                )
 
             tile_area: Optional[float] = None
-            stats = mf_build / "3-open-yosys-synthesis" / "stats.txt"
+            stats = orfs_flow / "reports" / platform / "CgraTemplateRTL" / "base" / "synth_stat.txt"
             if stats.is_file():
                 for line in stats.read_text(encoding="utf-8", errors="replace").splitlines():
                     if "Chip area for module " in line:
@@ -1004,21 +1007,28 @@ if {num_cgras} >= 2:
                             pass
                         break
             if tile_area is None:
-                raise RuntimeError("Yosys synthesis completed but tile area could not be parsed from stats.txt.")
+                raise RuntimeError("ORFS Yosys synthesis completed but tile area could not be parsed from synth_stat.txt.")
 
             self._update_job(
                 job_id,
                 status="running",
-                info={"progress": 85, "stage": "opensta_power", "timeCost": round(time.time() - t0, 1)},
+                info={
+                    "progress": 85,
+                    "stage": "opensta_power",
+                    "platform": platform,
+                    "sramTechNm": sram_tech_nm,
+                    "timeCost": round(time.time() - t0, 1),
+                },
             )
-            synth_dir = mf_build / "3-open-yosys-synthesis"
+            synth_netlist = orfs_flow / "results" / platform / "CgraTemplateRTL" / "base" / "1_synth.v"
+            liberties = self._platform_liberty_files(orfs_flow, platform)
             tile_power = run_opensta_power_estimation(
-                synth_dir / "outputs" / "design.v",
-                synth_dir / "inputs" / "adk" / "stdcells.lib",
+                synth_netlist,
+                liberties,
                 design_name="CgraTemplateRTL",
                 clock_period_ns=2.0,
                 toggle_activity=0.2,
-                work_dir=synth_dir,
+                work_dir=synth_netlist.parent,
             )
 
         self._update_job(
@@ -1027,6 +1037,8 @@ if {num_cgras} >= 2:
             info={
                 "progress": 100,
                 "stage": "done",
+                "platform": platform,
+                "sramTechNm": sram_tech_nm,
                 "timeCost": round(time.time() - t0, 1),
                 "tileArea": tile_area,
                 "tilePower": tile_power,
@@ -1076,15 +1088,68 @@ if {num_cgras} >= 2:
         )
         rel_cfg = os.path.relpath(cfg_path, orfs_flow)
         self._update_job(job_id, status="running", info={"progress": 40, "stage": "openroad_pnr"})
-        orfs_env = {**os.environ, "QT_QPA_PLATFORM": os.environ.get("QT_QPA_PLATFORM", "offscreen")}
-        proc = subprocess.run(
-            ["make", f"DESIGN_CONFIG=./{rel_cfg}"],
-            cwd=str(orfs_flow),
-            env=orfs_env,
-            capture_output=True,
-            text=True,
-            check=False,
+        num_cores = os.environ.get("NUM_CORES", "4")
+        orfs_env = {
+            **os.environ,
+            "QT_QPA_PLATFORM": os.environ.get("QT_QPA_PLATFORM", "offscreen"),
+            "NUM_CORES": num_cores,
+        }
+        logs_dir = orfs_flow / "logs" / platform / "CgraTemplateRTL" / "base"
+        stage_progress = (
+            ("6_report", 95),
+            ("6_1_merge", 93),
+            ("5_3_fillcell", 90),
+            ("5_2_route", 84),
+            ("5_1_grt", 76),
+            ("4_1_cts", 68),
+            ("3_5_place_dp", 64),
+            ("3_4_place_resized", 60),
+            ("3_3_place_gp", 56),
+            ("2_1_floorplan", 50),
+            ("1_2_yosys", 45),
+            ("1_1_yosys_canonicalize", 42),
         )
+        stop_watch = threading.Event()
+
+        def _watch_orfs_stage() -> None:
+            last_stage = "openroad_pnr"
+            while not stop_watch.wait(5.0):
+                if not logs_dir.is_dir():
+                    continue
+                for prefix, pct in stage_progress:
+                    matched = False
+                    for suffix in (".tmp.log", ".log"):
+                        cand = logs_dir / f"{prefix}{suffix}"
+                        try:
+                            if cand.is_file() and cand.stat().st_mtime >= t0:
+                                matched = True
+                                break
+                        except OSError:
+                            pass
+                    if matched:
+                        if prefix != last_stage:
+                            last_stage = prefix
+                            self._update_job(
+                                job_id,
+                                status="running",
+                                info={"progress": pct, "stage": prefix},
+                            )
+                        break
+
+        watcher = threading.Thread(target=_watch_orfs_stage, daemon=True)
+        watcher.start()
+        try:
+            proc = subprocess.run(
+                ["make", f"DESIGN_CONFIG=./{rel_cfg}", f"NUM_CORES={num_cores}"],
+                cwd=str(orfs_flow),
+                env=orfs_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        finally:
+            stop_watch.set()
+            watcher.join(timeout=1.0)
         if proc.returncode != 0:
             raise RuntimeError((proc.stderr or proc.stdout)[-2000:] or "OpenROAD layout failed")
 

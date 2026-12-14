@@ -1028,7 +1028,10 @@ if {num_cgras} >= 2:
                     "timeCost": round(time.time() - t0, 1),
                 },
             )
-            synth_netlist = orfs_flow / "results" / platform / "CgraTemplateRTL" / "base" / "1_synth.v"
+            synth_results_dir = orfs_flow / "results" / platform / "CgraTemplateRTL" / "base"
+            synth_netlist = synth_results_dir / "1_2_yosys.v"
+            if not synth_netlist.is_file():
+                synth_netlist = synth_results_dir / "1_synth.v"
             liberties = self._platform_liberty_files(orfs_flow, platform)
             tile_power = run_opensta_power_estimation(
                 synth_netlist,

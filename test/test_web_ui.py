@@ -275,6 +275,25 @@ def test_tool_runners_cacti_yosys_and_openroad(tmp_path: Path):
     copied_sv = (orfs_dir / "designs" / "src" / "CgraTemplateRTL" / "CgraTemplateRTL.v").read_text(encoding="utf-8")
     assert copied_sv.startswith("module CgraTemplateRTL\n(\n  input logic clk\n")
 
+    # Calling prepare_openroad_files again with identical inputs must preserve mtimes
+    # so ORFS `make` reuses an existing `1_synth.v` from Report Area/Power.
+    rtl_dst = orfs_dir / "designs" / "src" / "CgraTemplateRTL" / "CgraTemplateRTL.v"
+    cfg_dst = orfs_dir / "designs" / "nangate45" / "CgraTemplateRTL" / "config.mk"
+    old_mtime = rtl_dst.stat().st_mtime - 60.0
+    os.utime(rtl_dst, (old_mtime, old_mtime))
+    os.utime(cfg_dst, (old_mtime, old_mtime))
+    prepare_openroad_files(
+        tmp_path,
+        platform_name="nangate45",
+        constraint_file=sdc,
+        config_file=cfg,
+        verilog_dir=v_dir,
+        orfs_flow_dir=orfs_dir,
+        run_sv2v=False,
+    )
+    assert abs(rtl_dst.stat().st_mtime - old_mtime) < 1e-3
+    assert abs(cfg_dst.stat().st_mtime - old_mtime) < 1e-3
+
     # When run_sv2v=True is requested but sv2v is missing, keep slang intact.
     cfg_slang = tmp_path / "config_slang.mk"
     cfg_slang.write_text(

@@ -6,9 +6,10 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional, Union
+from typing import Callable, Optional, Sequence, Union
 
 
 @dataclass(frozen=True)
@@ -50,7 +51,7 @@ def parse_cacti_output(output: str) -> Optional[CactiResult]:
 
 
 def parse_yosys_area(output: str) -> Optional[float]:
-    """Parses chip area (converted to mm^2) from mflowgen/Yosys stdout."""
+    """Parses chip area (converted to mm^2) from ORFS/Yosys stdout."""
     marker = "Chip area for top module '\\CgraTemplateRTL': "
     if marker not in output:
         return None
@@ -61,17 +62,24 @@ def parse_yosys_area(output: str) -> Optional[float]:
     return area_um2 / 1_000_000.0
 
 
+_VALID_CACTI_TECH_UM = (0.022, 0.032, 0.040, 0.045, 0.065, 0.090)
+
+
+def _nearest_cacti_tech_um(tech_um: float) -> float:
+    return min(_VALID_CACTI_TECH_UM, key=lambda v: abs(v - tech_um))
+
+
 def run_cacti_estimation(
     repo_root: Union[str, Path],
     *,
     spm_size_kb: int,
     read_ports: int,
     write_ports: int,
+    tech_um: Optional[float] = None,
 ) -> Optional[CactiResult]:
     """Generates a temporary Cacti config and runs Cacti without mutating global CWD."""
     cacti_dir = Path(repo_root).resolve() / "tools" / "cacti"
     template_path = cacti_dir / "spm_template.cfg"
-    temp_cfg = cacti_dir / "spm_temp.cfg"
 
     cfg_text = template_path.read_text(encoding="utf-8")
     cfg_text = (
@@ -79,15 +87,29 @@ def run_cacti_estimation(
         .replace("[READ_PORT_COUNT]", str(int(read_ports)))
         .replace("[WRITE_PORT_COUNT]", str(int(write_ports)))
     )
-    temp_cfg.write_text(cfg_text, encoding="utf-8")
+    if tech_um is not None:
+        snapped = _nearest_cacti_tech_um(float(tech_um))
+        cfg_text = re.sub(
+            r"(?m)^-technology\s+\(u\)\s+[0-9.]+",
+            f"-technology (u) {snapped:.3f}",
+            cfg_text,
+        )
 
-    proc = subprocess.run(
-        [str(cacti_dir / "cacti"), "-infile", str(temp_cfg)],
-        cwd=str(cacti_dir),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    fd, tmp_name = tempfile.mkstemp(prefix="spm_", suffix=".cfg", dir=str(cacti_dir))
+    temp_cfg = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(cfg_text)
+        proc = subprocess.run(
+            [str(cacti_dir / "cacti"), "-infile", str(temp_cfg)],
+            cwd=str(cacti_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        temp_cfg.unlink(missing_ok=True)
+        Path(f"{temp_cfg}.out").unlink(missing_ok=True)
     return parse_cacti_output(proc.stdout)
 
 
@@ -208,6 +230,25 @@ def prepare_openroad_files(
                     standardized_lines.append(line)
         (v_dir / f"{module_name}.v").write_text("".join(standardized_lines), encoding="utf-8")
 
+    def _write_text_if_changed(dst: Path, content: str) -> None:
+        if dst.is_file():
+            try:
+                if dst.read_text(encoding="utf-8") == content:
+                    return
+            except OSError:
+                pass
+        dst.write_text(content, encoding="utf-8")
+
+    def _copy_if_changed(src: Path, dst: Path) -> None:
+        src_bytes = src.read_bytes()
+        if dst.is_file():
+            try:
+                if dst.read_bytes() == src_bytes:
+                    return
+            except OSError:
+                pass
+        shutil.copyfile(src, dst)
+
     src_dst_dir = orfs_dir / "designs" / "src" / module_name
     cfg_dst_dir = orfs_dir / "designs" / platform_name / module_name
     src_dst_dir.mkdir(parents=True, exist_ok=True)
@@ -215,14 +256,13 @@ def prepare_openroad_files(
 
     module_v = v_dir / f"{module_name}.v"
     if module_v.is_file():
-        shutil.copy2(module_v, src_dst_dir / f"{module_name}.v")
+        _copy_if_changed(module_v, src_dst_dir / f"{module_name}.v")
 
-    shutil.copy2(Path(constraint_file), cfg_dst_dir / Path(constraint_file).name)
+    _copy_if_changed(Path(constraint_file), cfg_dst_dir / Path(constraint_file).name)
     dst_config = cfg_dst_dir / "config.mk"
-    shutil.copy2(Path(config_file), dst_config)
 
     # Update PLATFORM on the first line of config.mk.
-    lines = dst_config.read_text(encoding="utf-8").splitlines(keepends=True)
+    lines = Path(config_file).read_text(encoding="utf-8").splitlines(keepends=True)
     if lines:
         lines[0] = f"export PLATFORM         = {platform_name}\n"
     else:
@@ -236,7 +276,7 @@ def prepare_openroad_files(
             else line
             for line in lines
         ]
-    dst_config.write_text("".join(lines), encoding="utf-8")
+    _write_text_if_changed(dst_config, "".join(lines))
     return dst_config
 
 
@@ -258,7 +298,7 @@ def parse_opensta_power(stdout: str) -> Optional[float]:
 
 def run_opensta_power_estimation(
     netlist_path: Union[str, Path],
-    liberty_path: Union[str, Path],
+    liberty_path: Union[str, Path, Sequence[Union[str, Path]]],
     *,
     design_name: str = "CgraTemplateRTL",
     clock_port: str = "clk",
@@ -268,6 +308,8 @@ def run_opensta_power_estimation(
 ) -> Optional[float]:
     """Runs standalone OpenSTA `report_power` on a Yosys gate-level netlist.
 
+    `liberty_path` may be a single `.lib` file or a sequence of `.lib` files
+    (e.g. ASAP7 NLDM libraries split across multiple files).
     Returns total logic power in mW, or `None` if `sta` is unavailable or fails.
     """
     sta_bin = shutil.which("sta")
@@ -279,17 +321,43 @@ def run_opensta_power_estimation(
         return None
 
     netlist = Path(netlist_path).resolve()
-    liberty = Path(liberty_path).resolve()
-    if not netlist.is_file() or not liberty.is_file():
+    raw_libs = [liberty_path] if isinstance(liberty_path, (str, Path)) else list(liberty_path)
+    liberties = [Path(p).resolve() for p in raw_libs if Path(p).is_file()]
+    if not netlist.is_file() or not liberties:
         return None
 
     run_dir = Path(work_dir).resolve() if work_dir else netlist.parent
     tcl_path = run_dir / "opensta_power.tcl"
+    read_lib_cmds = "".join(f'read_liberty "{lib}"\n' for lib in liberties)
+
+    # Convert clock_period_ns into the time_unit declared by the first Liberty
+    # library (e.g. ASAP7 declares `time_unit : "1ps"` -> 2 ns == 2000 ps;
+    # nangate45 declares `1ns` -> 2 ns == 2.0). Scan line-by-line so long
+    # license/comment headers never hide `time_unit`.
+    period_in_lib_units: Optional[float] = None
+    try:
+        with liberties[0].open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m_unit = re.search(r'time_unit\s*:\s*"(\d+(?:\.\d+)?)\s*(ps|ns|us)"', line)
+                if m_unit:
+                    scale = float(m_unit.group(1))
+                    unit = m_unit.group(2)
+                    unit_ns = {"ps": 1e-3, "ns": 1.0, "us": 1e3}[unit] * scale
+                    if unit_ns > 0:
+                        period_in_lib_units = clock_period_ns / unit_ns
+                    break
+                if re.match(r"^\s*cell\s*\(", line):
+                    break
+    except OSError:
+        return None
+    if period_in_lib_units is None:
+        return None
+
     tcl_path.write_text(
-        f'read_liberty "{liberty}"\n'
+        f"{read_lib_cmds}"
         f'read_verilog "{netlist}"\n'
         f"link_design {design_name}\n"
-        f"create_clock -name core_clock -period {clock_period_ns} [get_ports {clock_port}]\n"
+        f"create_clock -name core_clock -period {period_in_lib_units:g} [get_ports {clock_port}]\n"
         f"set_power_activity -global -activity {toggle_activity}\n"
         "report_power\n"
         "exit\n",

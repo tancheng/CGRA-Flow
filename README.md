@@ -54,6 +54,29 @@ docker run --rm --platform linux/amd64 -p 127.0.0.1:8080:8080 ghcr.io/tancheng/c
 ```
 Then open **http://localhost:8080** in your browser (no login or cloud account required).
 
+### AI Agent / MCP Integration (External Models & Coding Agents)
+The local Web UI server also exposes a zero-dependency **Model Context Protocol (MCP)** endpoint at **`http://127.0.0.1:8080/mcp`**, sharing the same live backend state as the Web UI (changes made by an external agent appear immediately in the browser).
+
+Connect any MCP-capable client (e.g., Antigravity, Claude Code, Codex, Cursor) with:
+```json
+{
+  "mcpServers": {
+    "cgra-flow": {
+      "url": "http://127.0.0.1:8080/mcp"
+    }
+  }
+}
+```
+For headless or stdio-only clients:
+```sh
+# Direct headless stdio mode (inside the container or local venv)
+python -m web_ui.mcp_server --stdio
+
+# Or bridge stdio to a running Docker/local Web UI server
+python -m web_ui.mcp_server --url http://127.0.0.1:8080/mcp
+```
+Pair the MCP server with the domain co-design playbook at [skills/cgra-codesign/SKILL.md](skills/cgra-codesign/SKILL.md).
+
 ### Headless Development Container
 If you don't need the Web UI and want an interactive shell with the toolchain pre-installed:
 ```sh

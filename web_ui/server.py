@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 
+from web_ui.mcp_server import CGRAFlowMCPServer
 from web_ui.portal_backend import PortalBackend
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -26,6 +27,7 @@ class CGRAFlowApp:
     def __init__(self, repo_root: Path = REPO_ROOT):
         self.repo_root = Path(repo_root).resolve()
         self.portal = PortalBackend(self.repo_root)
+        self.mcp = CGRAFlowMCPServer(self.portal)
 
 
 def make_handler(app: CGRAFlowApp, static_dir: Path = STATIC_DIR) -> type[BaseHTTPRequestHandler]:
@@ -81,7 +83,13 @@ def make_handler(app: CGRAFlowApp, static_dir: Path = STATIC_DIR) -> type[BaseHT
                 return
             try:
                 if path == "/api/health":
-                    self._send_json({"ok": True, "repo_root": str(app.repo_root)})
+                    self._send_json({"ok": True, "repo_root": str(app.repo_root), "mcp": "/mcp"})
+                    return
+                if path == "/mcp":
+                    self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+                    self.send_header("Allow", "POST, DELETE")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
                     return
                 if path.startswith("/api/storage/"):
                     rest = path[len("/api/storage/") :]
@@ -147,11 +155,41 @@ def make_handler(app: CGRAFlowApp, static_dir: Path = STATIC_DIR) -> type[BaseHT
                         return f"Cross-origin POST rejected (Origin '{origin}' != Host '{req_host}')."
             return None
 
+        def do_DELETE(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            host_err = self._check_host()
+            if host_err:
+                self._send_json({"error": host_err}, status=HTTPStatus.FORBIDDEN)
+                return
+            if path == "/mcp":
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_json({"error": f"Unknown endpoint: {path}"}, status=HTTPStatus.NOT_FOUND)
+
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
             csrf_err = self._check_host() or self._check_post_csrf()
             if csrf_err:
                 self._send_json({"error": csrf_err}, status=HTTPStatus.FORBIDDEN)
+                return
+            if path == "/mcp":
+                try:
+                    body = self._read_json()
+                except json.JSONDecodeError as exc:
+                    self._send_json(
+                        CGRAFlowMCPServer._jsonrpc_error(None, -32700, f"Parse error: {exc}"),
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                resp = app.mcp.handle_message(body)
+                if resp is None:
+                    self.send_response(HTTPStatus.ACCEPTED)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_json(resp)
                 return
             try:
                 body = self._read_json()
@@ -184,7 +222,7 @@ def main(argv: Optional[list[str]] = None) -> None:
 
     server = create_server(host=args.host, port=args.port)
     url = f"http://localhost:{args.port}"
-    print(f"CGRA-Flow Local Web UI listening at {url}", flush=True)
+    print(f"CGRA-Flow Local Web UI listening at {url} (MCP endpoint: {url}/mcp)", flush=True)
     if args.open:
         webbrowser.open(url)
     try:

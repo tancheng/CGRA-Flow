@@ -77,27 +77,6 @@ jobs:
     - name: Build for cacti
       working-directory: ${{github.workspace}}/tools/cacti
       run: make
-      
-      
-    - name: Install dependencies for sv2v
-      run: stack upgrade
-      
-    - name: Build for sv2v
-      working-directory: ${{github.workspace}}/tools/sv2v
-      run: make 
-      
-
-    - name: Install dependencies for tkinter
-      run: |
-        sudo apt-get install python3-tk
-        source ${HOME}/venv/bin/activate
-        pip install pillow
-
-    - name: Test for tkinter
-      working-directory: ${{github.workspace}}/
-      run: |
-        mkdir build && cd build
-        source ${HOME}/venv/bin/activate
 
   dataflow:
     runs-on: ubuntu-22.04

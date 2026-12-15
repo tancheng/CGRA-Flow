@@ -20,31 +20,23 @@ User Interface Snapshot/Demo
 
 https://github.com/user-attachments/assets/5789c06c-e7e9-40c2-99aa-4bdb6843f63b
 
-An online demo of the web UI is available at https://cgra-flow.vercel.app (click "Try as Guest", no sign-up needed). It supports visual architecture design, built-in and custom C/C++/MLIR kernel compilation & mapping, DFG/instruction visualization, PyMTL3 RTL component tests, and SystemVerilog generation; logic synthesis and physical layout require a local Docker runner. The web UI source is at [tancheng/cgra-flow-ui](https://github.com/tancheng/cgra-flow-ui). To explore the full RTL-to-layout flow, please set up CGRA-Flow locally or leverage the Docker image.
+An online demo of the web UI is available at https://cgra-flow.vercel.app (click "Try as Guest", no sign-up needed). It supports visual architecture design, built-in and custom C/C++/MLIR kernel compilation & mapping, DFG/instruction visualization, PyMTL3 RTL component tests, SystemVerilog generation, and **Bring-Your-Own GitHub Actions** synthesis/layout dispatch ([setup template](templates/github-actions-runner/README.md)). The web UI source is at [tancheng/cgra-flow-ui](https://github.com/tancheng/cgra-flow-ui). To run the full offline RTL-to-GDSII flow locally, use the Docker image below.
+
+### AI Agent / MCP Server Integration
+CGRA-Flow includes a zero-dependency **MCP server** (`web_ui/mcp_server.py`) and an agent co-design skill ([`skills/cgra-codesign/SKILL.md`](skills/cgra-codesign/SKILL.md)) so AI coding agents can drive CGRA architecture exploration, mapping, verification, and synthesis programmatically.
 
 
 Docker
 --------------------------------------------------------
-The docker image is available
-[here](https://hub.docker.com/r/cgra/cgra-flow/tags).
-The Neura artifact is available on the [neura-asplos-ae](https://github.com/tancheng/CGRA-Flow/tree/neura-asplos-ae) branch.
+| Image | Purpose |
+|---|---|
+| `ghcr.io/tancheng/cgra-flow:local-web-ui` | **Recommended**: Full offline Web UI + Neura + VectorCGRA + CACTI + Yosys (`slang`) + OpenSTA + OpenROAD |
+| `cgra/neura-flow:latest` | Headless CLI development container (also see [Docker Hub tags](https://hub.docker.com/r/cgra/cgra-flow/tags)) |
 
-> **Recommended machine configuration**
-> * CPU: >= 6 cores
-> * Memory: 25~30G
->
-> **2x2 tiles run time**:
-> | clk_period (ps) | frequency (Hz) | time (hour) |
-> |-------|-------|-------|
-> | 1000            | 1G             | ~40         |
-> | 10,000          | 100M           | ~7          |
-> | 100,000         | 10M            | ~7          |
+The Neura ASPLOS artifact is available on the [neura-asplos-ae](https://github.com/tancheng/CGRA-Flow/tree/neura-asplos-ae) branch.
 
 > [!TIP]
-> If you encounter an OOM (out of memory) error during the RTL2Layout stage, this indicates insufficient memory on your machine.
-> Based on our experience, routing for a single CGRA with 2×2 tiles requires approximately 100 GB of memory.
-> You can switch to a machine with larger memory capacity to proceed with RTL2Layout.
-> We provided a headless RTL2Layout script at [tools/rtl2layout.sh](tools/rtl2layout.sh) without invoking the GUI. Please ensure to modify any custom parameters accordingly.
+> **Physical Layout (OpenROAD) Memory & Runtime**: With Yosys's native `slang` frontend and `nangate45`, a compact 16-bit 2×2 CGRA completes full RTL-to-GDSII P&R in **~5.6 GB peak RAM** (and a 32-bit slim 2×2 CGRA in **~11.5 GB peak RAM**), easily fitting on a 16–32 GB laptop. Larger full-FU arrays or `asap7` (7 nm) require ≥64 GB RAM. See [doc/layout/OPENROAD_LAYOUT.md](doc/layout/OPENROAD_LAYOUT.md) for verified timings, multi-view layout outputs, and headless `tools/rtl2layout.sh` usage.
 
 ### Local Web UI (Recommended — Mac / Linux / Windows, no X11 needed)
 Run the full-toolchain offline Web UI (Design, Neura Mapping, VectorCGRA RTL Tests & SVerilog, CACTI/Yosys Synthesis, and OpenROAD Layout) in one command:

@@ -484,12 +484,17 @@ def ensure_zeonica_runner(repo_root: Path, build_dir: Path) -> Path:
     if not src_go.is_file():
         raise FileNotFoundError(f"Zeonica runner source not found: {src_go}")
 
-    if cached.is_file() and cached.stat().st_mtime >= src_go.stat().st_mtime:
-        return cached
-
     zeonica_dir = repo_root / "zeonica"
     if not (zeonica_dir / "go.mod").is_file():
         raise FileNotFoundError(f"Zeonica submodule not initialized at {zeonica_dir}")
+
+    latest_src_mtime = max(
+        src_go.stat().st_mtime,
+        (zeonica_dir / "go.mod").stat().st_mtime,
+        *(p.stat().st_mtime for p in zeonica_dir.rglob("*.go")),
+    )
+    if cached.is_file() and cached.stat().st_mtime >= latest_src_mtime:
+        return cached
 
     go_bin = shutil.which("go")
     if not go_bin:
@@ -801,13 +806,14 @@ th.sim_reset()
 
 cycles = 0
 complete_cycle = None
-while not th.done() and cycles < max_cycles:
+total_budget = max_cycles + len(preload_pkts) + len(kernel_pkts) + len(query_pkts) + 64
+while not th.done() and cycles < total_budget:
     th.sim_tick()
     cycles += 1
     if complete_cycle is None and int(th.collector.complete_seen):
         complete_cycle = cycles
 
-mem = [0] * layout["memory_words"]
+mem = [None] * layout["memory_words"]
 ret_val = 0
 returned = False
 for rec in th.collector.records:

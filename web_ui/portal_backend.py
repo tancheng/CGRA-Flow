@@ -650,7 +650,12 @@ class PortalBackend:
                         source_file_path = cand
                 else:
                     src = self._find_benchmark_source(bench)
-                    source_file_path = src
+                    snap = bdir / src.name
+                    try:
+                        shutil.copy2(src, snap)
+                        source_file_path = snap
+                    except OSError:
+                        source_file_path = src
                     compiled = compiler.compile_source(src, bdir)
                     if not compiled.kernels:
                         raise NeuraCompilerError(f"No kernel found in {src.name}")
@@ -1295,7 +1300,17 @@ if {num_cgras} >= 2:
                     src_path = cand
                     break
         if src_path is None:
+            if any(c.is_file() and c.suffix.lower() == ".mlir" for c in bdir.iterdir()):
+                raise ValueError(
+                    f"Benchmark '{bench_name}' was uploaded as MLIR without C/C++ source; "
+                    "Golden-compared simulation and RTL verification require C/C++ source."
+                )
             src_path = self._find_benchmark_source(bench_name)
+        elif src_path.suffix.lower() == ".mlir":
+            raise ValueError(
+                f"Benchmark '{bench_name}' is MLIR-only ({src_path.name}); "
+                "Golden-compared simulation and RTL verification require C/C++ source."
+            )
 
         kernel_name = str(bench_meta.get("kernel_name") or bench_name)
         return map_id, bench_name, src_path, yaml_path, llvm_ir_path, kernel_name
@@ -1366,32 +1381,33 @@ if {num_cgras} >= 2:
         jinfo = job.get("info") or {}
         t0 = time.time()
 
-        # Resolve target benchmark list (supports `benchmarks: [...]`, single `benchmark`, or all mapped)
+        # Pin a single mapping job for the entire batch so concurrent mappings cannot split it.
+        req_mapping_id = jinfo.get("mapping_job_id")
+        proj_id = proj.get("id")
+        with self._lock:
+            mapping_jobs = [
+                dict(j)
+                for j in self._db["jobs"]
+                if j.get("type") == "mapping"
+                and j.get("status") == "success"
+                and (proj_id is None or j.get("project_id") == proj_id)
+            ]
+        mapping_jobs.sort(key=lambda j: str(j.get("created_at") or ""), reverse=True)
+        chosen_job = (
+            next((j for j in mapping_jobs if j.get("id") == req_mapping_id), None)
+            if req_mapping_id
+            else (mapping_jobs[0] if mapping_jobs else None)
+        )
+        if not chosen_job:
+            raise ValueError("No completed mapping job found for this project. Run Mapping first.")
+        pinned_mapping_id = chosen_job["id"]
+
         req_benches = jinfo.get("benchmarks")
         if isinstance(req_benches, list) and req_benches:
             bench_list = [str(b) for b in req_benches if b]
         elif jinfo.get("benchmark"):
             bench_list = [str(jinfo["benchmark"])]
         else:
-            # Discover all successful benchmarks in the latest mapping job for this project
-            req_mapping_id = jinfo.get("mapping_job_id")
-            proj_id = proj.get("id")
-            with self._lock:
-                mapping_jobs = [
-                    dict(j)
-                    for j in self._db["jobs"]
-                    if j.get("type") == "mapping"
-                    and j.get("status") == "success"
-                    and (proj_id is None or j.get("project_id") == proj_id)
-                ]
-            mapping_jobs.sort(key=lambda j: str(j.get("created_at") or ""), reverse=True)
-            chosen_job = (
-                next((j for j in mapping_jobs if j.get("id") == req_mapping_id), None)
-                if req_mapping_id
-                else (mapping_jobs[0] if mapping_jobs else None)
-            )
-            if not chosen_job:
-                raise ValueError("No completed mapping job found for this project. Run Mapping first.")
             benches_map = (chosen_job.get("info") or {}).get("benchmarks") or {}
             bench_list = [k for k, v in benches_map.items() if v.get("status") == "success"]
             if not bench_list:
@@ -1425,7 +1441,7 @@ if {num_cgras} >= 2:
             )
             try:
                 per_job = dict(job)
-                per_job["info"] = {**jinfo, "benchmark": bname}
+                per_job["info"] = {**jinfo, "mapping_job_id": pinned_mapping_id, "benchmark": bname}
                 map_id, resolved_bench, src_path, yaml_path, llvm_ir_path, kernel_name = (
                     self._resolve_mapped_kernel(per_job, proj)
                 )

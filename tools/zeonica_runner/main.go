@@ -42,17 +42,17 @@ type simResult struct {
 type traceEvent struct {
 	Cycle    int    `json:"cycle"`
 	Type     string `json:"type"` // "inst" | "dataflow"
-	X        int    `json:"x,omitempty"`
-	Y        int    `json:"y,omitempty"`
+	X        int    `json:"x"`
+	Y        int    `json:"y"`
 	OpCode   string `json:"opcode,omitempty"`
 	Pred     bool   `json:"pred"`
 	Behavior string `json:"behavior,omitempty"`
-	SrcX     int    `json:"srcX,omitempty"`
-	SrcY     int    `json:"srcY,omitempty"`
-	DstX     int    `json:"dstX,omitempty"`
-	DstY     int    `json:"dstY,omitempty"`
-	Data     int64  `json:"data,omitempty"`
-	Color    int    `json:"color,omitempty"`
+	SrcX     int    `json:"srcX"`
+	SrcY     int    `json:"srcY"`
+	DstX     int    `json:"dstX"`
+	DstY     int    `json:"dstY"`
+	Data     int64  `json:"data"`
+	Color    int    `json:"color"`
 }
 
 type traceBundle struct {

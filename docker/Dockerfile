@@ -9,7 +9,6 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LLVM_RELEASE_URL="https://github.com/tancheng/CGRA-Flow/releases/download/LLVM%406146a88/llvm-project-6146a88-prebuild.tar.xz" \
     GO_VERSION="1.24.3"
 
-ENV PATH="/WORK_REPO/CGRA-Flow/tools/sv2v/bin:$PATH"
 ENV PATH="/WORK_REPO/CGRA-Flow/tools/OpenROAD-flow-scripts/tools/install/OpenROAD/bin:$PATH"
 ENV PATH="/WORK_REPO/verilator/bin/:$PATH"
 ENV PATH="/WORK_REPO/llvm-project/bin:$PATH"
@@ -19,9 +18,9 @@ SHELL ["/bin/bash", "-c"]
 
 # Install System Dependencies.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    graphviz libffi-dev python3-tk vim python3.11 python3.11-venv \
+    graphviz libffi-dev vim python3.11 python3.11-venv \
     wget curl git cmake make build-essential ninja-build lld \
-    && curl -sSL https://get.haskellstack.org/ | sh
+    && rm -rf /var/lib/apt/lists/*
 
 # Install Go (Required for Zeonica)
 RUN wget https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz \
@@ -34,9 +33,8 @@ RUN git config --global url."https://github.com/".insteadOf "git@github.com:" \
     && git clone --recursive https://github.com/tancheng/CGRA-Flow.git \
     && ln -s /OpenROAD-flow-scripts/ /WORK_REPO/CGRA-Flow/tools/
 
-# Builds C++ Tools (Cacti, sv2v)
-RUN cd /WORK_REPO/CGRA-Flow/tools/cacti && make -j1 \
-    && cd /WORK_REPO/CGRA-Flow/tools/sv2v && make -j1
+# Builds C++ Tools (Cacti)
+RUN cd /WORK_REPO/CGRA-Flow/tools/cacti && make -j1
 
 # Setup Zeonica (Install Go Dependencies)
 RUN cd /WORK_REPO/CGRA-Flow/zeonica && \
@@ -50,8 +48,8 @@ RUN wget https://github.com/tancheng/pymtl-verilator/raw/master/verilator-travis
 # Python Environment Setup
 RUN python3.11 -m venv /WORK_REPO/venv \
     && source /WORK_REPO/venv/bin/activate \
-    && pip3 install --no-cache-dir py==1.11.0 wheel py-markdown-table pillow customtkinter PyYAML "lit==18.1.8" requests \
-    && pip3 install --no-cache-dir -U git+https://github.com/tancheng/pymtl3.1@yo-struct-list-fix \
+    && pip3 install --no-cache-dir py==1.11.0 wheel py-markdown-table pillow PyYAML "lit==18.1.8" requests \
+    && pip3 install --no-cache-dir -U git+https://github.com/pymtl/pymtl3.git@23b906c0 git+https://github.com/cornell-brg/pymtl3-net.git@f843934 \
     && rm -rf /root/.cache/pip
 
 # Download and extract pre-built LLVM.

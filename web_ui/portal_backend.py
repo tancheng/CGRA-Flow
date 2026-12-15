@@ -30,6 +30,14 @@ import yaml
 
 from common.arch_yaml import FlowList, dump_yaml
 from common.constants import fuTypeList
+from common.kernel_runner import (
+    compare_against_golden,
+    infer_kernel_spec,
+    patch_neura_yaml,
+    run_c_golden,
+    run_vectorcgra_rtl_simulation,
+    run_zeonica_simulation,
+)
 from common.neura_compiler import NeuraCompiler, NeuraCompilerError, NeuraToolchain
 from common.tool_runners import (
     prepare_openroad_files,
@@ -560,6 +568,10 @@ class PortalBackend:
                 self._run_synthesis(job, proj)
             elif jtype == "layout":
                 self._run_layout(job)
+            elif jtype == "simulate":
+                self._run_simulate(job, proj)
+            elif jtype == "verify_kernel_rtl":
+                self._run_verify_kernel_rtl(job, proj)
             else:
                 raise ValueError(f"Unsupported job type: {jtype}")
         except Exception as exc:
@@ -630,10 +642,15 @@ class PortalBackend:
             bdir = job_dir / "benchmarks" / safe_bench
             bdir.mkdir(parents=True, exist_ok=True)
             try:
+                source_file_path: Optional[Path] = None
                 if custom_kernel and (bench == custom_kernel.get("name") or len(bench_list) == 1):
                     mlir_path, kernel_name = self._prepare_custom_kernel(custom_kernel, bdir, compiler)
+                    cand = bdir / Path(str(custom_kernel.get("filename") or "custom.cpp")).name
+                    if cand.is_file():
+                        source_file_path = cand
                 else:
                     src = self._find_benchmark_source(bench)
+                    source_file_path = src
                     compiled = compiler.compile_source(src, bdir)
                     if not compiled.kernels:
                         raise NeuraCompilerError(f"No kernel found in {src.name}")
@@ -675,6 +692,8 @@ class PortalBackend:
                     "status": "success",
                     "execution_time_ms": int((time.time() - bt0) * 1000),
                     "test_passed": True,
+                    "kernel_name": kernel_name,
+                    "source_path": str(source_file_path) if source_file_path else None,
                     "compiled_ii": int(res.compiled_ii),
                     "rec_mii": int(res.rec_mii),
                     "res_mii": int(res.res_mii),
@@ -1208,3 +1227,178 @@ if {num_cgras} >= 2:
                 "log": (proc.stdout + "\n" + proc.stderr)[-4000:],
             },
         )
+
+    def _resolve_mapped_kernel(
+        self,
+        job: dict[str, Any],
+        proj: dict[str, Any],
+    ) -> tuple[str, str, Path, Path, Optional[Path], Path]:
+        """Resolves (mapping_job_id, benchmark, source_path, yaml_path, llvm_ir_path, kernel_name)."""
+        jinfo = job.get("info") or {}
+        req_mapping_id = jinfo.get("mapping_job_id")
+        req_bench = jinfo.get("benchmark")
+        proj_id = proj.get("id")
+
+        with self._lock:
+            mapping_jobs = [
+                dict(j)
+                for j in self._db["jobs"]
+                if j.get("type") == "mapping"
+                and j.get("status") == "success"
+                and (proj_id is None or j.get("project_id") == proj_id)
+            ]
+        mapping_jobs.sort(key=lambda j: str(j.get("created_at") or ""), reverse=True)
+
+        chosen_job = None
+        if req_mapping_id:
+            chosen_job = next((j for j in mapping_jobs if j.get("id") == req_mapping_id), None)
+        if chosen_job is None and mapping_jobs:
+            chosen_job = mapping_jobs[0]
+        if chosen_job is None:
+            raise ValueError("No completed mapping job found for this project. Run Mapping first.")
+
+        map_id = _safe_id(chosen_job["id"], "job")
+        benches = (chosen_job.get("info") or {}).get("benchmarks") or {}
+        if req_bench and req_bench in benches and benches[req_bench].get("status") == "success":
+            bench_name = req_bench
+        else:
+            bench_name = next((k for k, v in benches.items() if v.get("status") == "success"), None)
+        if not bench_name:
+            raise ValueError("Selected mapping job has no successful benchmark.")
+
+        bench_meta = benches[bench_name]
+        safe_bench = _safe_id(bench_name, "bench")
+        bdir = self.work_root / "jobs" / map_id / "benchmarks" / safe_bench
+        yaml_path = bdir / "tmp-generated-instructions.yaml"
+        if not yaml_path.is_file():
+            raise FileNotFoundError(f"Compiled instructions YAML not found: {yaml_path}")
+
+        llvm_ir_path = None
+        for ir_name in ("kernel-full.ll", "kernel-only.ll"):
+            cand_ir = bdir / ir_name
+            if cand_ir.is_file():
+                llvm_ir_path = cand_ir
+                break
+
+        src_str = bench_meta.get("source_path")
+        src_path = Path(src_str) if src_str and Path(src_str).is_file() else None
+        if src_path is None:
+            # Fallback: look for uploaded .c/.cpp inside bdir or built-in benchmark source
+            for ext in (".cpp", ".c", ".cc", ".cxx"):
+                cands = list(bdir.glob(f"*{ext}"))
+                if cands:
+                    src_path = cands[0]
+                    break
+        if src_path is None:
+            src_path = self._find_benchmark_source(bench_name)
+
+        kernel_name = str(bench_meta.get("kernel_name") or bench_name)
+        return map_id, bench_name, src_path, yaml_path, llvm_ir_path, kernel_name
+
+    def _run_simulate(self, job: dict[str, Any], proj: dict[str, Any]) -> None:
+        """Runs Zeonica cycle-accurate simulation vs C Golden with trace export."""
+        job_id = _safe_id(job["id"], "job")
+        jinfo = job.get("info") or {}
+        t0 = time.time()
+
+        map_id, bench_name, src_path, yaml_path, llvm_ir_path, kernel_name = (
+            self._resolve_mapped_kernel(job, proj)
+        )
+        work_dir = self.work_root / "jobs" / job_id / "simulate"
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        user_inputs = jinfo.get("inputs") if isinstance(jinfo.get("inputs"), dict) else None
+        spec = infer_kernel_spec(src_path, llvm_ir_path, kernel_name, user_inputs=user_inputs)
+        patched_yaml = work_dir / "patched_instructions.yaml"
+        patch_meta = patch_neura_yaml(spec, yaml_path, patched_yaml)
+
+        self._update_job(job_id, status="running", info={"stage": "golden", "benchmark": bench_name})
+        golden = run_c_golden(src_path, spec, work_dir / "golden")
+
+        self._update_job(job_id, status="running", info={"stage": "zeonica", "benchmark": bench_name})
+        enable_trace = bool(jinfo.get("enable_trace", True))
+        sim_res, trace_path = run_zeonica_simulation(
+            patched_yaml=patched_yaml,
+            spec=spec,
+            rows=patch_meta["rows"],
+            columns=patch_meta["columns"],
+            work_dir=work_dir / "zeonica",
+            repo_root=self.repo_root,
+            build_dir=self.work_root,
+            enable_trace=enable_trace,
+        )
+        comparison = compare_against_golden(spec, golden, sim_res)
+
+        trace_url = None
+        if trace_path and trace_path.is_file():
+            trace_url = self._store_artifact(
+                "job-artifacts",
+                f"{job_id}/zeonica_trace.json",
+                trace_path.read_bytes(),
+            )
+
+        info = {
+            "simulator": "zeonica",
+            "mapping_job_id": map_id,
+            "benchmark": bench_name,
+            "kernel_name": spec.kernel_name,
+            "compiled_ii": patch_meta["compiled_ii"],
+            "rows": patch_meta["rows"],
+            "columns": patch_meta["columns"],
+            "passed": comparison["passed"],
+            "cycles": comparison["cycles"],
+            "wall_seconds": round(time.time() - t0, 3),
+            "sim_wall_seconds": sim_res.get("wall_seconds"),
+            "spec": spec.to_summary_dict(),
+            "comparison": comparison,
+            "traceUrl": trace_url,
+        }
+        self._update_job(job_id, status="success", info=info)
+
+    def _run_verify_kernel_rtl(self, job: dict[str, Any], proj: dict[str, Any]) -> None:
+        """Runs the mapped kernel on VectorCGRA CgraRTL and compares against C Golden."""
+        job_id = _safe_id(job["id"], "job")
+        jinfo = job.get("info") or {}
+        t0 = time.time()
+
+        map_id, bench_name, src_path, yaml_path, llvm_ir_path, kernel_name = (
+            self._resolve_mapped_kernel(job, proj)
+        )
+        work_dir = self.work_root / "jobs" / job_id / "verify_kernel_rtl"
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        user_inputs = jinfo.get("inputs") if isinstance(jinfo.get("inputs"), dict) else None
+        max_cycles = int(jinfo.get("max_cycles") or 1200)
+        spec = infer_kernel_spec(src_path, llvm_ir_path, kernel_name, user_inputs=user_inputs)
+        patched_yaml = work_dir / "patched_instructions.yaml"
+        patch_meta = patch_neura_yaml(spec, yaml_path, patched_yaml)
+
+        self._update_job(job_id, status="running", info={"stage": "golden", "benchmark": bench_name})
+        golden = run_c_golden(src_path, spec, work_dir / "golden")
+
+        self._update_job(job_id, status="running", info={"stage": "vectorcgra_rtl", "benchmark": bench_name})
+        rtl_res = run_vectorcgra_rtl_simulation(
+            patched_yaml=patched_yaml,
+            spec=spec,
+            work_dir=work_dir / "vcgra",
+            repo_root=self.repo_root,
+            max_cycles=max_cycles,
+        )
+        comparison = compare_against_golden(spec, golden, rtl_res)
+
+        info = {
+            "simulator": "vectorcgra_rtl",
+            "mapping_job_id": map_id,
+            "benchmark": bench_name,
+            "kernel_name": spec.kernel_name,
+            "compiled_ii": patch_meta["compiled_ii"],
+            "rows": patch_meta["rows"],
+            "columns": patch_meta["columns"],
+            "passed": comparison["passed"],
+            "cycles": comparison["cycles"],
+            "total_cycles": rtl_res.get("total_cycles"),
+            "wall_seconds": round(time.time() - t0, 2),
+            "spec": spec.to_summary_dict(),
+            "comparison": comparison,
+        }
+        self._update_job(job_id, status="success", info=info)

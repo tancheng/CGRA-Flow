@@ -1,0 +1,825 @@
+"""End-to-end kernel execution and verification on Zeonica and VectorCGRA RTL.
+
+Bridges Neura's compiled ``tmp-generated-instructions.yaml`` with:
+  1. Native C/C++ Golden execution (``clang`` / ``clang++`` with ``-fwrapv``).
+  2. Zeonica cycle-accurate simulation (``tools/zeonica_runner/main.go``) with
+     compact per-cycle PE & DataFlow trace export.
+  3. VectorCGRA ``CgraRTL`` hardware simulation via ``ScriptFactory``.
+
+All three consume the exact same word-addressed shared memory image (arrays
+separated by guard words) and the same argument-patched instruction YAML.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+import yaml
+
+GUARD_WORD = 0x13572468
+GUARD_GAP = 2
+DEFAULT_ARRAY_LEN = 32
+DEFAULT_SCALAR_VAL = 3
+MAX_REPORTED_DIFFS = 32
+
+_ARG_RE = re.compile(r"^%?(arg\d+)$")
+_BAD_OPERANDS = ("UNRESOLVED", "UNSUPPORTED_CONSTANT")
+
+
+def to_int32(v: int) -> int:
+    v = int(v) & 0xFFFFFFFF
+    return v - (1 << 32) if (v & 0x80000000) else v
+
+
+@dataclass
+class ArgSpec:
+    index: int
+    name: str
+    kind: str  # "array" | "scalar"
+    base: int = 0
+    length: int = 0
+    values: list[int] = field(default_factory=list)
+    value: int = 0
+    elem_type: str = "int"  # "int" | "float"
+
+
+@dataclass
+class KernelRunSpec:
+    kernel_name: str
+    cpp_function: str
+    language: str  # "c" | "c++"
+    returns_value: bool
+    args: list[ArgSpec]
+    memory_words: int
+    initial_memory: list[int]
+    guard_addrs: list[int]
+
+    def arg_operand_values(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for a in self.args:
+            out[f"arg{a.index}"] = a.base if a.kind == "array" else a.value
+        return out
+
+    def to_memory_layout_dict(self) -> dict[str, Any]:
+        return {
+            "kernel": self.kernel_name,
+            "memory_words": self.memory_words,
+            "returns_value": self.returns_value,
+            "initial_memory": self.initial_memory,
+        }
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "kernel": self.kernel_name,
+            "function": self.cpp_function,
+            "language": self.language,
+            "returns_value": self.returns_value,
+            "memory_words": self.memory_words,
+            "args": [
+                {
+                    "index": a.index,
+                    "name": a.name,
+                    "kind": a.kind,
+                    "base": a.base,
+                    "length": a.length,
+                    "value": a.value,
+                    "initial_preview": a.values[:16] if a.kind == "array" else None,
+                }
+                for a in self.args
+            ],
+        }
+
+
+def _demangle_cpp_name(symbol: str, source_path: Optional[Path] = None) -> str:
+    """Converts a mangled Itanium C++ symbol (e.g. _Z7my_axpyPKiS0_Pii) to 'my_axpy'."""
+    sym = symbol.lstrip("@")
+    if not sym.startswith("_Z"):
+        return sym
+    cppfilt = shutil.which("c++filt")
+    if cppfilt:
+        try:
+            out = subprocess.check_output([cppfilt, sym], text=True, timeout=5).strip()
+            # e.g. "my_axpy(int const*, int const*, int*, int)" -> "my_axpy"
+            if "(" in out:
+                base = out.split("(", 1)[0].strip()
+                if "::" in base:
+                    base = base.split("::")[-1]
+                if base:
+                    return base
+        except Exception:
+            pass
+    # Fallback regex for simple _Z<len><name>...
+    m = re.match(r"^_Z(\d+)(.+)$", sym)
+    if m:
+        length = int(m.group(1))
+        rest = m.group(2)
+        if len(rest) >= length:
+            return rest[:length]
+    return sym
+
+
+def _parse_llvm_define(ll_text: str, preferred_symbol: Optional[str] = None) -> tuple[str, bool, list[tuple[str, str]]]:
+    """Extracts (symbol_name, returns_value, [(param_name, kind), ...]) from LLVM IR define line.
+
+    kind is 'array' for pointer params, 'scalar' otherwise.
+    """
+    define_re = re.compile(
+        r"define\s+(?:[^{@]*?\s+)?(?P<ret>void|i\d+|float|double|ptr)\s+@(?P<sym>\"[^\"]+\"|[^\s(]+)\s*\((?P<params>[^)]*)\)",
+        re.MULTILINE,
+    )
+    matches = list(define_re.finditer(ll_text))
+    if not matches:
+        raise ValueError("Could not find a function definition in LLVM IR.")
+
+    chosen = None
+    if preferred_symbol:
+        clean_pref = preferred_symbol.lstrip("@").strip('"')
+        for m in matches:
+            if m.group("sym").strip('"') == clean_pref:
+                chosen = m
+                break
+    if chosen is None:
+        # Pick first non-main function
+        for m in matches:
+            if m.group("sym").strip('"') != "main":
+                chosen = m
+                break
+    if chosen is None:
+        chosen = matches[0]
+
+    sym = chosen.group("sym").strip('"')
+    returns_value = chosen.group("ret").strip() != "void"
+    params_raw = chosen.group("params").strip()
+    params: list[tuple[str, str]] = []
+    if params_raw:
+        for idx, part in enumerate(params_raw.split(",")):
+            tok = part.strip()
+            if not tok:
+                continue
+            kind = "array" if (re.search(r"\bptr\b", tok) or "*" in tok) else "scalar"
+            name_m = re.search(r"%([A-Za-z_][A-Za-z0-9_.]*)\s*$", tok)
+            pname = name_m.group(1) if name_m else f"arg{idx}"
+            params.append((pname, kind))
+    return sym, returns_value, params
+
+
+def infer_kernel_spec(
+    source_path: Path,
+    llvm_ir_path: Optional[Path],
+    kernel_name: str,
+    user_inputs: Optional[dict[str, Any]] = None,
+) -> KernelRunSpec:
+    """Builds a concrete KernelRunSpec with shared memory layout and guard words."""
+    user_inputs = user_inputs or {}
+    ext = source_path.suffix.lower()
+    language = "c++" if ext in (".cpp", ".cc", ".cxx", ".hpp") else "c"
+
+    sym = kernel_name
+    returns_value = False
+    param_defs: list[tuple[str, str]] = []
+
+    if llvm_ir_path and llvm_ir_path.is_file():
+        sym, returns_value, param_defs = _parse_llvm_define(
+            llvm_ir_path.read_text(encoding="utf-8", errors="ignore"),
+            preferred_symbol=kernel_name,
+        )
+
+    cpp_func = _demangle_cpp_name(sym, source_path)
+    default_len = int(user_inputs.get("array_len") or DEFAULT_ARRAY_LEN)
+    default_len = max(4, min(default_len, 256))
+    user_args = user_inputs.get("args") if isinstance(user_inputs.get("args"), list) else []
+
+    args: list[ArgSpec] = []
+    mem: list[int] = []
+    guard_addrs: list[int] = []
+
+    for idx, (inferred_name, kind) in enumerate(param_defs):
+        override = user_args[idx] if idx < len(user_args) and isinstance(user_args[idx], dict) else {}
+        arg_name = str(override.get("name") or inferred_name or f"arg{idx}")
+        if kind == "array":
+            if isinstance(override.get("values"), list) and override["values"]:
+                vals = [to_int32(int(x)) for x in override["values"]]
+            else:
+                # Deterministic non-trivial test values so bugs show up clearly.
+                vals = [((idx + 1) * (i + 1)) % 17 for i in range(default_len)]
+            base = len(mem)
+            mem.extend(vals)
+            args.append(ArgSpec(
+                index=idx,
+                name=arg_name,
+                kind="array",
+                base=base,
+                length=len(vals),
+                values=vals,
+            ))
+            for _ in range(GUARD_GAP):
+                guard_addrs.append(len(mem))
+                mem.append(GUARD_WORD)
+        else:
+            if "value" in override and override["value"] is not None:
+                val = to_int32(int(override["value"]))
+            else:
+                val = DEFAULT_SCALAR_VAL
+            args.append(ArgSpec(
+                index=idx,
+                name=arg_name,
+                kind="scalar",
+                value=val,
+            ))
+
+    if not mem:
+        # Kernel takes no pointer arguments; still provide a minimal 16-word memory image.
+        mem = [GUARD_WORD] * 16
+        guard_addrs = list(range(16))
+
+    return KernelRunSpec(
+        kernel_name=cpp_func,
+        cpp_function=cpp_func,
+        language=language,
+        returns_value=returns_value,
+        args=args,
+        memory_words=len(mem),
+        initial_memory=mem,
+        guard_addrs=guard_addrs,
+    )
+
+
+def patch_neura_yaml(spec: KernelRunSpec, neura_yaml: Path, out_yaml: Path) -> dict[str, Any]:
+    """Replaces symbolic argN operands with concrete #base / #value immediates."""
+    root = yaml.safe_load(neura_yaml.read_text(encoding="utf-8"))
+    if not root or "array_config" not in root:
+        raise ValueError(f"{neura_yaml} has no array_config")
+
+    values = spec.arg_operand_values()
+    replaced: list[tuple[str, int]] = []
+    problems: list[str] = []
+    opcodes: set[str] = set()
+
+    for core in root["array_config"].get("cores", []):
+        for entry in core.get("entries", []):
+            for inst in entry.get("instructions", []):
+                for op in inst.get("operations", []):
+                    opcodes.add(str(op.get("opcode", "")))
+                    for key in ("src_operands", "dst_operands"):
+                        for opnd in op.get(key, []) or []:
+                            text = str(opnd.get("operand", ""))
+                            m = _ARG_RE.match(text)
+                            if m:
+                                name = m.group(1)
+                                if name not in values:
+                                    problems.append(
+                                        f"{op.get('opcode')} uses {name}, but kernel has only {len(spec.args)} args"
+                                    )
+                                    continue
+                                opnd["operand"] = f"#{values[name]}"
+                                replaced.append((name, values[name]))
+                            elif any(bad in text for bad in _BAD_OPERANDS):
+                                problems.append(f"{op.get('opcode')} has unresolved operand {text}")
+
+    if problems:
+        raise ValueError("Neura YAML cannot be patched:\n  " + "\n  ".join(problems))
+
+    out_yaml.write_text(yaml.safe_dump(root, sort_keys=False), encoding="utf-8")
+    cfg = root["array_config"]
+    return {
+        "compiled_ii": int(cfg.get("compiled_ii", 1)),
+        "columns": int(cfg.get("columns", 4)),
+        "rows": int(cfg.get("rows", 4)),
+        "opcodes": sorted(opcodes),
+        "arg_replacements": sorted(set(replaced)),
+        "num_cores": len(cfg.get("cores", [])),
+    }
+
+
+def run_c_golden(source_path: Path, spec: KernelRunSpec, work_dir: Path) -> dict[str, Any]:
+    """Compiles and executes a native C/C++ harness to produce the reference result."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    is_cxx = spec.language == "c++"
+    init = ",".join(str(v) for v in spec.initial_memory)
+    call_args = []
+    for arg in spec.args:
+        if arg.kind == "array":
+            call_args.append(f"(int*)(cg_mem + {arg.base})" if is_cxx else f"(void*)(cg_mem + {arg.base})")
+        else:
+            call_args.append(str(arg.value))
+    call_expr = f"{spec.cpp_function}({', '.join(call_args)})"
+    ret_code = (
+        f"  long long cg_ret = (long long)({call_expr});\n"
+        if spec.returns_value
+        else f"  {call_expr};\n  long long cg_ret = 0;\n"
+    )
+    src_abs = str(source_path.resolve()).replace("\\", "\\\\")
+    harness_src = (
+        "/* Auto-generated by CGRA-Flow kernel_runner */\n"
+        "#include <stdio.h>\n"
+        "#include <stdint.h>\n"
+        "#define main cgra_flow_orig_main\n"
+        f'#include "{src_abs}"\n'
+        "#undef main\n\n"
+        f"static int32_t cg_mem[{spec.memory_words}] = {{{init}}};\n\n"
+        "int main(void) {\n"
+        f"{ret_code}"
+        '  printf("{\\"return\\": %lld, \\"memory\\": [", cg_ret);\n'
+        f"  for (int i = 0; i < {spec.memory_words}; ++i)\n"
+        '    printf(i ? ",%d" : "%d", (int)cg_mem[i]);\n'
+        '  printf("]}\\n");\n'
+        "  return 0;\n"
+        "}\n"
+    )
+    ext = ".cpp" if is_cxx else ".c"
+    harness_path = work_dir / f"golden_harness{ext}"
+    harness_path.write_text(harness_src, encoding="utf-8")
+    exe_path = work_dir / "golden_bin"
+
+    if is_cxx:
+        cc = os.environ.get("HOST_CXX") or shutil.which("clang++") or shutil.which("g++") or "g++"
+        std = "-std=c++17"
+    else:
+        cc = os.environ.get("HOST_CC") or shutil.which("clang") or shutil.which("gcc") or "gcc"
+        std = "-std=gnu11"
+
+    cmd = [cc, std, "-O1", "-w", "-fwrapv", f"-I{source_path.parent}", str(harness_path), "-o", str(exe_path)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed to compile C Golden harness: {(proc.stderr or proc.stdout).strip()[:800]}")
+
+    run_proc = subprocess.run([str(exe_path)], capture_output=True, text=True, timeout=30)
+    if run_proc.returncode != 0:
+        raise RuntimeError(f"C Golden execution failed: {(run_proc.stderr or run_proc.stdout).strip()[:800]}")
+
+    raw_out = run_proc.stdout.strip().splitlines()[-1]
+    data = json.loads(raw_out)
+    return {
+        "return": to_int32(int(data["return"])) if spec.returns_value else 0,
+        "memory": [to_int32(int(x)) for x in data["memory"]],
+    }
+
+
+def compare_against_golden(
+    spec: KernelRunSpec,
+    golden: dict[str, Any],
+    actual: dict[str, Any],
+) -> dict[str, Any]:
+    """Compares simulator/RTL memory image and return value against C Golden."""
+    g_mem = golden["memory"]
+    a_mem = actual.get("memory") or []
+    guard_set = set(spec.guard_addrs)
+
+    stray_writes: list[dict[str, int]] = []
+    for addr in spec.guard_addrs:
+        got = a_mem[addr] if addr < len(a_mem) else None
+        if got != GUARD_WORD:
+            stray_writes.append({"addr": addr, "expected": GUARD_WORD, "actual": got})
+
+    arrays_report: list[dict[str, Any]] = []
+    total_mismatches = 0
+    for arg in spec.args:
+        if arg.kind != "array":
+            continue
+        diffs: list[dict[str, Any]] = []
+        changed_from_init = False
+        for offset in range(arg.length):
+            addr = arg.base + offset
+            exp = g_mem[addr]
+            got = a_mem[addr] if addr < len(a_mem) else None
+            if exp != spec.initial_memory[addr]:
+                changed_from_init = True
+            if got != exp:
+                total_mismatches += 1
+                if len(diffs) < MAX_REPORTED_DIFFS:
+                    diffs.append({"index": offset, "addr": addr, "expected": exp, "actual": got})
+        arrays_report.append({
+            "name": arg.name,
+            "base": arg.base,
+            "length": arg.length,
+            "modified": changed_from_init,
+            "passed": len(diffs) == 0,
+            "mismatches": diffs,
+            "expected_preview": g_mem[arg.base : arg.base + min(arg.length, 16)],
+            "actual_preview": a_mem[arg.base : arg.base + min(arg.length, 16)],
+        })
+
+    ret_report = None
+    if spec.returns_value:
+        exp_ret = golden["return"]
+        got_ret = actual.get("return")
+        ret_ok = (got_ret == exp_ret) and (actual.get("returned", True) is not False)
+        ret_report = {
+            "expected": exp_ret,
+            "actual": got_ret,
+            "passed": ret_ok,
+        }
+
+    timed_out = bool(actual.get("timed_out"))
+    passed = (
+        not timed_out
+        and total_mismatches == 0
+        and len(stray_writes) == 0
+        and (ret_report is None or ret_report["passed"])
+    )
+
+    return {
+        "passed": passed,
+        "timed_out": timed_out,
+        "cycles": actual.get("cycles"),
+        "wall_seconds": actual.get("wall_seconds"),
+        "mismatched_words": total_mismatches,
+        "stray_writes": stray_writes[:MAX_REPORTED_DIFFS],
+        "return": ret_report,
+        "arrays": arrays_report,
+    }
+
+
+def ensure_zeonica_runner(repo_root: Path, build_dir: Path) -> Path:
+    """Returns path to the compiled zeonica-runner binary, building it once if needed."""
+    prebuilt = Path("/usr/local/bin/zeonica-runner")
+    if prebuilt.is_file() and os.access(prebuilt, os.X_OK):
+        return prebuilt
+
+    cached = build_dir / "zeonica-runner"
+    src_go = repo_root / "tools" / "zeonica_runner" / "main.go"
+    if not src_go.is_file():
+        raise FileNotFoundError(f"Zeonica runner source not found: {src_go}")
+
+    if cached.is_file() and cached.stat().st_mtime >= src_go.stat().st_mtime:
+        return cached
+
+    zeonica_dir = repo_root / "zeonica"
+    if not (zeonica_dir / "go.mod").is_file():
+        raise FileNotFoundError(f"Zeonica submodule not initialized at {zeonica_dir}")
+
+    go_bin = shutil.which("go")
+    if not go_bin:
+        raise RuntimeError("Go toolchain (`go`) not found on PATH; cannot build zeonica-runner.")
+
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [go_bin, "build", "-o", str(cached.resolve()), str(src_go.resolve())],
+        cwd=str(zeonica_dir),
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed to build zeonica-runner: {(proc.stderr or proc.stdout).strip()[:800]}")
+    return cached
+
+
+def run_zeonica_simulation(
+    patched_yaml: Path,
+    spec: KernelRunSpec,
+    rows: int,
+    columns: int,
+    work_dir: Path,
+    repo_root: Path,
+    build_dir: Path,
+    enable_trace: bool = True,
+) -> tuple[dict[str, Any], Optional[Path]]:
+    """Executes patched_yaml on Zeonica and returns (raw_result_dict, trace_json_path)."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    runner = ensure_zeonica_runner(repo_root, build_dir)
+
+    layout_path = work_dir / "memory.json"
+    layout_path.write_text(json.dumps(spec.to_memory_layout_dict()), encoding="utf-8")
+
+    arch_path = work_dir / "zeonica_arch.yaml"
+    arch_cfg = {
+        "cgra_defaults": {"rows": int(rows), "columns": int(columns)},
+        "tile_defaults": {"num_registers": 32, "local_memory_words": max(256, spec.memory_words * 2), "vector_lanes": 1},
+        "simulator": {
+            "logging": {"enabled": bool(enable_trace), "enableTrace": bool(enable_trace)},
+            "device": {"memory_mode": "shared"},
+        },
+    }
+    arch_path.write_text(yaml.safe_dump(arch_cfg, sort_keys=False), encoding="utf-8")
+
+    out_path = work_dir / "zeonica_result.json"
+    trace_path = (work_dir / "zeonica_trace.json") if enable_trace else None
+
+    cmd = [
+        str(runner),
+        "-program", str(patched_yaml),
+        "-memory", str(layout_path),
+        "-arch", str(arch_path),
+        "-out", str(out_path),
+    ]
+    if trace_path is not None:
+        cmd.extend(["-trace-out", str(trace_path)])
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Zeonica simulation failed: {(proc.stderr or proc.stdout).strip()[:800]}")
+
+    res = json.loads(out_path.read_text(encoding="utf-8"))
+    return res, (trace_path if trace_path and trace_path.is_file() else None)
+
+
+_VCGRA_SUBPROCESS_SCRIPT = r"""
+import json, math, sys, time, yaml
+from pathlib import Path
+
+repo_root = sys.argv[1]
+prog_path = sys.argv[2]
+layout_path = sys.argv[3]
+out_path = sys.argv[4]
+max_cycles = int(sys.argv[5])
+
+sys.path.insert(0, repo_root)
+sys.path.insert(0, str(Path(repo_root) / "VectorCGRA"))
+
+from pymtl3 import *
+from pymtl3.passes.sim.PrepareSimPass import b1
+from VectorCGRA.cgra.CgraRTL import CgraRTL
+from VectorCGRA.fu.flexible.FlexibleFuRTL import FlexibleFuRTL
+from VectorCGRA.fu.single.AdderRTL import AdderRTL
+from VectorCGRA.fu.single.CompRTL import CompRTL
+from VectorCGRA.fu.single.ConstRTL import ConstRTL
+from VectorCGRA.fu.single.DivRTL import DivRTL
+from VectorCGRA.fu.single.GepRTL import GepRTL
+from VectorCGRA.fu.single.GrantRTL import GrantRTL
+from VectorCGRA.fu.single.LogicRTL import LogicRTL
+from VectorCGRA.fu.single.MemUnitRTL import MemUnitRTL
+from VectorCGRA.fu.single.MulRTL import MulRTL
+from VectorCGRA.fu.single.PhiRTL import PhiRTL
+from VectorCGRA.fu.single.RetRTL import RetRTL
+from VectorCGRA.fu.single.SelRTL import SelRTL
+from VectorCGRA.fu.single.ShifterRTL import ShifterRTL
+from VectorCGRA.lib.basic.val_rdy.ifcs import RecvIfcRTL
+from VectorCGRA.lib.basic.val_rdy.SourceRTL import SourceRTL
+from VectorCGRA.lib.cmd_type import *
+from VectorCGRA.lib.messages import *
+from VectorCGRA.lib.util.common import *
+from VectorCGRA.validation.script_generator import ScriptFactory
+
+def to_int32(v):
+    v &= 0xFFFFFFFF
+    return v - (1 << 32) if v & 0x80000000 else v
+
+def next_pow2(n):
+    return 1 << max(0, math.ceil(math.log2(max(n, 1))))
+
+class Collector(Component):
+    def construct(s, PktType):
+        s.recv = RecvIfcRTL(PktType)
+        s.recv.rdy //= 1
+        s.records = []
+        s.complete_seen = OutPort(b1)
+        s.num_load_responses = 0
+
+        @update_ff
+        def collect():
+            if s.reset:
+                s.complete_seen <<= 0
+            elif s.recv.val:
+                payload = s.recv.msg.payload
+                cmd = int(payload.cmd)
+                s.records.append({
+                    "cmd": cmd,
+                    "src": int(s.recv.msg.src),
+                    "data": int(payload.data.payload),
+                    "predicate": int(payload.data.predicate),
+                    "addr": int(payload.data_addr),
+                })
+                if cmd == CMD_COMPLETE:
+                    s.complete_seen <<= 1
+                elif cmd == CMD_LOAD_RESPONSE:
+                    s.num_load_responses += 1
+
+class Harness(Component):
+    def construct(s, cfg, ctrl_pkts, query_pkts, drain_cycles):
+        CtrlPktType = cfg["IntraCgraPktType"]
+        DataType = cfg["DataType"]
+        DataAddrType = cfg["DataAddrType"]
+        width, height = cfg["width"], cfg["height"]
+
+        s.src_ctrl = SourceRTL(CtrlPktType, ctrl_pkts)
+        s.src_query = SourceRTL(CtrlPktType, query_pkts)
+        s.collector = Collector(CtrlPktType)
+        s.num_queries = len(query_pkts)
+
+        s.dut = CgraRTL(
+            cfg["CgraPayloadType"],
+            cfg["num_cgra_rows"], cfg["num_cgra_columns"],
+            width, height, cfg["ctrl_mem_size"],
+            cfg["data_mem_size_global"], cfg["data_mem_size_per_bank"],
+            cfg["num_banks_per_cgra"], cfg["num_registers_per_reg_bank"],
+            cfg["ctrl_mem_size"], 0, True,
+            FlexibleFuRTL, cfg["fu_list"], "Mesh",
+            cfg["controller2addr_map"], cfg["idTo2d_map"],
+            is_multi_cgra=False,
+        )
+        s.dut.cgra_id //= 0
+        s.collector.recv //= s.dut.send_to_cpu_pkt
+        s.dut.address_lower //= DataAddrType(cfg["controller2addr_map"][0][0])
+        s.dut.address_upper //= DataAddrType(cfg["controller2addr_map"][0][1])
+
+        for col in range(width):
+            for side in ("north", "south"):
+                getattr(s.dut, f"send_data_on_boundary_{side}")[col].rdy //= 0
+                getattr(s.dut, f"recv_data_on_boundary_{side}")[col].val //= 0
+                getattr(s.dut, f"recv_data_on_boundary_{side}")[col].msg //= DataType()
+        for row in range(height):
+            for side in ("west", "east"):
+                getattr(s.dut, f"send_data_on_boundary_{side}")[row].rdy //= 0
+                getattr(s.dut, f"recv_data_on_boundary_{side}")[row].val //= 0
+                getattr(s.dut, f"recv_data_on_boundary_{side}")[row].msg //= DataType()
+
+        DrainType = mk_bits(max(1, clog2(drain_cycles + 2)))
+        s.drain = Wire(DrainType)
+
+        @update_ff
+        def drain_counter():
+            if s.reset:
+                s.drain <<= 0
+            elif s.collector.complete_seen & (s.drain < drain_cycles):
+                s.drain <<= s.drain + 1
+
+        @update
+        def mux_cpu_pkt():
+            s.dut.recv_from_cpu_pkt.val @= s.src_ctrl.send.val
+            s.dut.recv_from_cpu_pkt.msg @= s.src_ctrl.send.msg
+            s.src_ctrl.send.rdy @= s.dut.recv_from_cpu_pkt.rdy
+            s.src_query.send.rdy @= 0
+            if s.collector.complete_seen & (s.drain >= drain_cycles) & ~s.src_ctrl.send.val:
+                s.dut.recv_from_cpu_pkt.val @= s.src_query.send.val
+                s.dut.recv_from_cpu_pkt.msg @= s.src_query.send.msg
+                s.src_query.send.rdy @= s.dut.recv_from_cpu_pkt.rdy
+                s.src_ctrl.send.rdy @= 0
+
+    def done(s):
+        return (s.src_ctrl.done() and s.src_query.done()
+                and s.collector.num_load_responses >= s.num_queries)
+
+t0 = time.time()
+layout = json.loads(Path(layout_path).read_text())
+program = yaml.safe_load(Path(prog_path).read_text())
+arr = program["array_config"]
+width, height, ii = int(arr["columns"]), int(arr["rows"]), int(arr["compiled_ii"])
+
+opcodes = {
+    op["opcode"]
+    for core in arr.get("cores", [])
+    for entry in core.get("entries", [])
+    for inst in entry.get("instructions", [])
+    for op in inst.get("operations", [])
+}
+
+fu_list = [AdderRTL, MulRTL, LogicRTL, ShifterRTL, PhiRTL, ConstRTL,
+           CompRTL, GrantRTL, MemUnitRTL, SelRTL, RetRTL]
+if any("DIV" in o or "REM" in o for o in opcodes):
+    fu_list.append(DivRTL)
+if "GEP_2D" in opcodes:
+    fu_list.append(GepRTL)
+
+num_cgra_columns, num_cgra_rows = 4, 1
+num_cgras = num_cgra_columns * num_cgra_rows
+num_banks_per_cgra = 2
+data_words = max(128, next_pow2(layout["memory_words"]))
+data_mem_size_per_bank = data_words // num_banks_per_cgra
+per_cgra = data_mem_size_per_bank * num_banks_per_cgra
+data_mem_size_global = per_cgra * num_cgras
+ctrl_mem_size = max(32, next_pow2(ii + 1))
+# Neura allocates 4 register banks x 8 regs = 32 regs ($0..$7, $8..$15, ...).
+num_registers_per_reg_bank = 8
+num_tile_inports = num_tile_outports = 4
+num_fu_inports, num_fu_outports = 4, 2
+num_tiles = width * height
+
+DataType = mk_data(32, 1)
+DataAddrType = mk_bits(clog2(data_mem_size_global))
+RegIdxType = mk_bits(clog2(num_registers_per_reg_bank))
+CtrlType = mk_ctrl(num_fu_inports, num_fu_outports, num_tile_inports,
+                   num_tile_outports, num_registers_per_reg_bank)
+CtrlAddrType = mk_bits(clog2(ctrl_mem_size))
+CgraPayloadType = mk_cgra_payload(DataType, DataAddrType, CtrlType, CtrlAddrType)
+IntraCgraPktType = mk_intra_cgra_pkt(num_cgra_columns, num_cgra_rows, num_tiles, CgraPayloadType)
+
+cfg = {
+    "fu_list": fu_list, "width": width, "height": height, "ii": ii,
+    "num_cgra_columns": num_cgra_columns, "num_cgra_rows": num_cgra_rows,
+    "ctrl_mem_size": ctrl_mem_size,
+    "data_mem_size_global": data_mem_size_global,
+    "data_mem_size_per_bank": data_mem_size_per_bank,
+    "num_banks_per_cgra": num_banks_per_cgra,
+    "num_registers_per_reg_bank": num_registers_per_reg_bank,
+    "controller2addr_map": {i: [i * per_cgra, (i + 1) * per_cgra - 1] for i in range(num_cgras)},
+    "idTo2d_map": {i: [i % num_cgra_columns, i // num_cgra_columns] for i in range(num_cgras)},
+    "DataType": DataType, "DataAddrType": DataAddrType, "RegIdxType": RegIdxType,
+    "CtrlType": CtrlType, "CtrlAddrType": CtrlAddrType,
+    "CgraPayloadType": CgraPayloadType, "IntraCgraPktType": IntraCgraPktType,
+    "TileInType": mk_bits(clog2(num_tile_inports + num_fu_inports + 1)),
+    "FuInType": mk_bits(clog2(num_fu_inports + 1)),
+    "FuOutType": mk_bits(clog2(num_fu_outports + 1)),
+}
+
+preload_pkts = [
+    IntraCgraPktType(payload=CgraPayloadType(
+        cmd=CMD_STORE_REQUEST,
+        data=DataType(v & 0xFFFFFFFF, 1),
+        data_addr=DataAddrType(addr)))
+    for addr, v in enumerate(layout["initial_memory"])
+]
+
+factory = ScriptFactory(
+    path=prog_path, CtrlType=CtrlType, IntraCgraPktType=IntraCgraPktType,
+    CgraPayloadType=CgraPayloadType, TileInType=cfg["TileInType"],
+    FuOutType=cfg["FuOutType"], CMD_CONFIG_input=CMD_CONFIG,
+    FuInType=cfg["FuInType"], ii=ii, loop_times=0,
+    CMD_CONST_input=CMD_CONST,
+    CMD_CONFIG_COUNT_PER_ITER_input=CMD_CONFIG_COUNT_PER_ITER,
+    CMD_CONFIG_TOTAL_CTRL_COUNT_input=CMD_CONFIG_TOTAL_CTRL_COUNT,
+    CMD_CONFIG_PROLOGUE_FU_input=CMD_CONFIG_PROLOGUE_FU,
+    CMD_CONFIG_PROLOGUE_ROUTING_CROSSBAR_input=CMD_CONFIG_PROLOGUE_ROUTING_CROSSBAR,
+    CMD_CONFIG_PROLOGUE_FU_CROSSBAR_input=CMD_CONFIG_PROLOGUE_FU_CROSSBAR,
+    CMD_LAUNCH_input=CMD_LAUNCH, DataType=DataType, B1Type=b1, B2Type=b2,
+    RegIdxType=RegIdxType, CtrlAddrType=CtrlAddrType,
+    DataAddrType=DataAddrType, num_registers_per_reg_bank=num_registers_per_reg_bank,
+)
+per_tile = factory.makeVectorCGRAPkts()
+kernel_pkts = []
+for key in sorted(per_tile, key=lambda xy: (xy[1], xy[0])):
+    kernel_pkts.extend(per_tile[key])
+
+query_pkts = [
+    IntraCgraPktType(payload=CgraPayloadType(
+        cmd=CMD_LOAD_REQUEST, data_addr=DataAddrType(addr)))
+    for addr in range(layout["memory_words"])
+]
+
+th = Harness(cfg, preload_pkts + kernel_pkts, query_pkts, drain_cycles=16)
+th.elaborate()
+th.apply(DefaultPassGroup())
+th.sim_reset()
+
+cycles = 0
+complete_cycle = None
+while not th.done() and cycles < max_cycles:
+    th.sim_tick()
+    cycles += 1
+    if complete_cycle is None and int(th.collector.complete_seen):
+        complete_cycle = cycles
+
+mem = [0] * layout["memory_words"]
+ret_val = 0
+returned = False
+for rec in th.collector.records:
+    if rec["cmd"] == CMD_LOAD_RESPONSE and rec["addr"] < len(mem):
+        mem[rec["addr"]] = to_int32(rec["data"])
+    elif rec["cmd"] == CMD_COMPLETE:
+        ret_val = to_int32(rec["data"])
+        returned = True
+
+res = {
+    "simulator": "vectorcgra",
+    "done": bool(th.done()),
+    "timed_out": not bool(th.done()),
+    "cycles": complete_cycle if complete_cycle is not None else cycles,
+    "total_cycles": cycles,
+    "returned": returned,
+    "return": ret_val,
+    "memory": mem,
+    "wall_seconds": round(time.time() - t0, 2),
+}
+Path(out_path).write_text(json.dumps(res))
+"""
+
+
+def run_vectorcgra_rtl_simulation(
+    patched_yaml: Path,
+    spec: KernelRunSpec,
+    work_dir: Path,
+    repo_root: Path,
+    max_cycles: int = 1200,
+    timeout_seconds: int = 600,
+) -> dict[str, Any]:
+    """Runs patched_yaml on VectorCGRA CgraRTL in an isolated subprocess."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    layout_path = work_dir / "memory.json"
+    layout_path.write_text(json.dumps(spec.to_memory_layout_dict()), encoding="utf-8")
+
+    script_path = work_dir / "run_vcgra_rtl.py"
+    script_path.write_text(_VCGRA_SUBPROCESS_SCRIPT, encoding="utf-8")
+    out_path = work_dir / "vcgra_result.json"
+
+    proc = subprocess.run(
+        [sys.executable, str(script_path), str(repo_root), str(patched_yaml), str(layout_path), str(out_path), str(max_cycles)],
+        cwd=str(work_dir),
+        capture_output=True,
+        text=True,
+        timeout=timeout_seconds,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"VectorCGRA RTL simulation failed: {err[-1200:]}")
+
+    return json.loads(out_path.read_text(encoding="utf-8"))

@@ -26,8 +26,11 @@ COPY --from=ui-builder /ui/dist /WORK_REPO/CGRA-Flow/web_ui/static
 COPY test/test_web_ui.py /WORK_REPO/CGRA-Flow/test/test_web_ui.py
 COPY tools/rtl2layout.sh /WORK_REPO/CGRA-Flow/tools/rtl2layout.sh
 COPY tools/build_dataflow.sh /WORK_REPO/CGRA-Flow/tools/build_dataflow.sh
+COPY tools/zeonica_runner /WORK_REPO/CGRA-Flow/tools/zeonica_runner
 COPY docker/config.mk /WORK_REPO/CGRA-Flow/docker/config.mk
 COPY docker/constraint.sdc /WORK_REPO/CGRA-Flow/docker/constraint.sdc
+RUN cd /WORK_REPO/CGRA-Flow/zeonica \
+    && go build -o /usr/local/bin/zeonica-runner /WORK_REPO/CGRA-Flow/tools/zeonica_runner/main.go
 # Update VectorCGRA + upstream pymtl3/pymtl3-net for 8/16/32-bit, parameterized FP FUs,
 # and 1D multi-CGRA support (VectorCGRA#354/#357/#358/#359).
 RUN /WORK_REPO/venv/bin/pip install --no-cache-dir \

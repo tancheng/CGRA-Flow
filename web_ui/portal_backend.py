@@ -1252,14 +1252,18 @@ if {num_cgras} >= 2:
         chosen_job = None
         if req_mapping_id:
             chosen_job = next((j for j in mapping_jobs if j.get("id") == req_mapping_id), None)
-        if chosen_job is None and mapping_jobs:
+            if chosen_job is None:
+                raise ValueError(f"Requested mapping job '{req_mapping_id}' was not found or did not succeed.")
+        elif mapping_jobs:
             chosen_job = mapping_jobs[0]
         if chosen_job is None:
             raise ValueError("No completed mapping job found for this project. Run Mapping first.")
 
         map_id = _safe_id(chosen_job["id"], "job")
         benches = (chosen_job.get("info") or {}).get("benchmarks") or {}
-        if req_bench and req_bench in benches and benches[req_bench].get("status") == "success":
+        if req_bench:
+            if req_bench not in benches or benches[req_bench].get("status") != "success":
+                raise ValueError(f"Requested benchmark '{req_bench}' did not succeed in mapping job '{map_id}'.")
             bench_name = req_bench
         else:
             bench_name = next((k for k, v in benches.items() if v.get("status") == "success"), None)
@@ -1279,15 +1283,16 @@ if {num_cgras} >= 2:
             if cand_ir.is_file():
                 llvm_ir_path = cand_ir
                 break
+        if llvm_ir_path is None:
+            raise FileNotFoundError(f"LLVM IR (kernel-full.ll) not found in {bdir}; cannot infer kernel signature.")
 
         src_str = bench_meta.get("source_path")
         src_path = Path(src_str) if src_str and Path(src_str).is_file() else None
         if src_path is None:
-            # Fallback: look for uploaded .c/.cpp inside bdir or built-in benchmark source
-            for ext in (".cpp", ".c", ".cc", ".cxx"):
-                cands = list(bdir.glob(f"*{ext}"))
-                if cands:
-                    src_path = cands[0]
+            # Fallback: look for uploaded .c/.cpp inside bdir (case-insensitive)
+            for cand in sorted(bdir.iterdir()):
+                if cand.is_file() and cand.suffix.lower() in {".cpp", ".c", ".cc", ".cxx"}:
+                    src_path = cand
                     break
         if src_path is None:
             src_path = self._find_benchmark_source(bench_name)

@@ -1356,49 +1356,175 @@ if {num_cgras} >= 2:
         self._update_job(job_id, status="success", info=info)
 
     def _run_verify_kernel_rtl(self, job: dict[str, Any], proj: dict[str, Any]) -> None:
-        """Runs the mapped kernel on VectorCGRA CgraRTL and compares against C Golden."""
+        """Runs one or more mapped kernels on VectorCGRA CgraRTL and compares against C Golden."""
         job_id = _safe_id(job["id"], "job")
         jinfo = job.get("info") or {}
         t0 = time.time()
 
-        map_id, bench_name, src_path, yaml_path, llvm_ir_path, kernel_name = (
-            self._resolve_mapped_kernel(job, proj)
-        )
-        work_dir = self.work_root / "jobs" / job_id / "verify_kernel_rtl"
-        work_dir.mkdir(parents=True, exist_ok=True)
+        # Resolve target benchmark list (supports `benchmarks: [...]`, single `benchmark`, or all mapped)
+        req_benches = jinfo.get("benchmarks")
+        if isinstance(req_benches, list) and req_benches:
+            bench_list = [str(b) for b in req_benches if b]
+        elif jinfo.get("benchmark"):
+            bench_list = [str(jinfo["benchmark"])]
+        else:
+            # Discover all successful benchmarks in the latest mapping job for this project
+            req_mapping_id = jinfo.get("mapping_job_id")
+            proj_id = proj.get("id")
+            with self._lock:
+                mapping_jobs = [
+                    dict(j)
+                    for j in self._db["jobs"]
+                    if j.get("type") == "mapping"
+                    and j.get("status") == "success"
+                    and (proj_id is None or j.get("project_id") == proj_id)
+                ]
+            mapping_jobs.sort(key=lambda j: str(j.get("created_at") or ""), reverse=True)
+            chosen_job = (
+                next((j for j in mapping_jobs if j.get("id") == req_mapping_id), None)
+                if req_mapping_id
+                else (mapping_jobs[0] if mapping_jobs else None)
+            )
+            if not chosen_job:
+                raise ValueError("No completed mapping job found for this project. Run Mapping first.")
+            benches_map = (chosen_job.get("info") or {}).get("benchmarks") or {}
+            bench_list = [k for k, v in benches_map.items() if v.get("status") == "success"]
+            if not bench_list:
+                raise ValueError("Selected mapping job has no successful benchmarks.")
 
         user_inputs = jinfo.get("inputs") if isinstance(jinfo.get("inputs"), dict) else None
         max_cycles = int(jinfo.get("max_cycles") or 1200)
-        spec = infer_kernel_spec(src_path, llvm_ir_path, kernel_name, user_inputs=user_inputs)
-        patched_yaml = work_dir / "patched_instructions.yaml"
-        patch_meta = patch_neura_yaml(spec, yaml_path, patched_yaml)
 
-        self._update_job(job_id, status="running", info={"stage": "golden", "benchmark": bench_name})
-        golden = run_c_golden(src_path, spec, work_dir / "golden")
+        cases: list[dict[str, Any]] = [
+            {"benchmark": b, "status": "pending"} for b in bench_list
+        ]
+        completed = 0
+        passed_count = 0
+        failed_count = 0
+        last_map_id = None
+        first_result: Optional[dict[str, Any]] = None
 
-        self._update_job(job_id, status="running", info={"stage": "vectorcgra_rtl", "benchmark": bench_name})
-        rtl_res = run_vectorcgra_rtl_simulation(
-            patched_yaml=patched_yaml,
-            spec=spec,
-            work_dir=work_dir / "vcgra",
-            repo_root=self.repo_root,
-            max_cycles=max_cycles,
-        )
-        comparison = compare_against_golden(spec, golden, rtl_res)
+        for idx, bname in enumerate(bench_list):
+            bt0 = time.time()
+            cases[idx] = {"benchmark": bname, "status": "running", "stage": "golden"}
+            self._update_job(
+                job_id,
+                status="running",
+                info={
+                    "stage": "golden",
+                    "benchmark": bname,
+                    "total": len(bench_list),
+                    "completed": completed,
+                    "cases": list(cases),
+                },
+            )
+            try:
+                per_job = dict(job)
+                per_job["info"] = {**jinfo, "benchmark": bname}
+                map_id, resolved_bench, src_path, yaml_path, llvm_ir_path, kernel_name = (
+                    self._resolve_mapped_kernel(per_job, proj)
+                )
+                last_map_id = map_id
 
-        info = {
+                safe_b = _safe_id(resolved_bench, "bench")
+                work_dir = self.work_root / "jobs" / job_id / "verify_kernel_rtl" / safe_b
+                work_dir.mkdir(parents=True, exist_ok=True)
+
+                spec = infer_kernel_spec(src_path, llvm_ir_path, kernel_name, user_inputs=user_inputs)
+                patched_yaml = work_dir / "patched_instructions.yaml"
+                patch_meta = patch_neura_yaml(spec, yaml_path, patched_yaml)
+
+                golden = run_c_golden(src_path, spec, work_dir / "golden")
+
+                cases[idx] = {"benchmark": resolved_bench, "status": "running", "stage": "vectorcgra_rtl"}
+                self._update_job(
+                    job_id,
+                    status="running",
+                    info={
+                        "stage": "vectorcgra_rtl",
+                        "benchmark": resolved_bench,
+                        "total": len(bench_list),
+                        "completed": completed,
+                        "cases": list(cases),
+                    },
+                )
+
+                rtl_res = run_vectorcgra_rtl_simulation(
+                    patched_yaml=patched_yaml,
+                    spec=spec,
+                    work_dir=work_dir / "vcgra",
+                    repo_root=self.repo_root,
+                    max_cycles=max_cycles,
+                )
+                comparison = compare_against_golden(spec, golden, rtl_res)
+                ok = bool(comparison["passed"])
+                if ok:
+                    passed_count += 1
+                else:
+                    failed_count += 1
+
+                case_entry = {
+                    "benchmark": resolved_bench,
+                    "kernel_name": spec.kernel_name,
+                    "status": "pass" if ok else "fail",
+                    "passed": ok,
+                    "compiled_ii": patch_meta["compiled_ii"],
+                    "rows": patch_meta["rows"],
+                    "columns": patch_meta["columns"],
+                    "cycles": comparison["cycles"],
+                    "total_cycles": rtl_res.get("total_cycles"),
+                    "wall_seconds": round(time.time() - bt0, 2),
+                    "comparison": comparison,
+                    "spec": spec.to_summary_dict(),
+                }
+                cases[idx] = case_entry
+                if first_result is None:
+                    first_result = case_entry
+            except Exception as exc:
+                failed_count += 1
+                cases[idx] = {
+                    "benchmark": bname,
+                    "status": "fail",
+                    "passed": False,
+                    "wall_seconds": round(time.time() - bt0, 2),
+                    "error": str(exc),
+                }
+            completed += 1
+            self._update_job(
+                job_id,
+                status="running",
+                info={
+                    "stage": "vectorcgra_rtl",
+                    "benchmark": bname,
+                    "total": len(bench_list),
+                    "completed": completed,
+                    "cases": list(cases),
+                },
+            )
+
+        all_passed = failed_count == 0 and passed_count > 0
+        info: dict[str, Any] = {
             "simulator": "vectorcgra_rtl",
-            "mapping_job_id": map_id,
-            "benchmark": bench_name,
-            "kernel_name": spec.kernel_name,
-            "compiled_ii": patch_meta["compiled_ii"],
-            "rows": patch_meta["rows"],
-            "columns": patch_meta["columns"],
-            "passed": comparison["passed"],
-            "cycles": comparison["cycles"],
-            "total_cycles": rtl_res.get("total_cycles"),
+            "mapping_job_id": last_map_id,
+            "total": len(bench_list),
+            "completed": completed,
+            "passed_count": passed_count,
+            "failed_count": failed_count,
+            "passed": all_passed,
             "wall_seconds": round(time.time() - t0, 2),
-            "spec": spec.to_summary_dict(),
-            "comparison": comparison,
+            "cases": cases,
         }
+        # Preserve top-level single-kernel fields for backward compatibility
+        if first_result:
+            info.update({
+                "benchmark": first_result["benchmark"],
+                "kernel_name": first_result["kernel_name"],
+                "compiled_ii": first_result["compiled_ii"],
+                "rows": first_result["rows"],
+                "columns": first_result["columns"],
+                "cycles": first_result["cycles"],
+                "total_cycles": first_result.get("total_cycles"),
+                "spec": first_result.get("spec"),
+                "comparison": first_result.get("comparison"),
+            })
         self._update_job(job_id, status="success", info=info)

@@ -17,7 +17,8 @@ CGRA-Flow is an integrated framework for CGRA compilation, exploration, synthesi
 
 User Interface Snapshot/Demo
 --------------------------------------------------------------------------
-![Neura-Flow demo 20260307](https://github.com/user-attachments/assets/bb8ae79b-ecf5-4b13-ade3-935b39a449c5)
+
+https://github.com/user-attachments/assets/e2cfb49b-6eef-4178-b411-b41b602047ea
 
 An online demo of the web UI is available at https://cgra-flow.vercel.app (click "Try as Guest", no sign-up needed). It supports visual architecture design, built-in and custom C/C++/MLIR kernel compilation & mapping, DFG/instruction visualization, PyMTL3 RTL component tests, and SystemVerilog generation; logic synthesis and physical layout require a local Docker runner. The web UI source is at [tancheng/cgra-flow-ui](https://github.com/tancheng/cgra-flow-ui). To explore the full RTL-to-layout flow, please set up CGRA-Flow locally or leverage the Docker image.
 

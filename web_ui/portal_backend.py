@@ -1484,6 +1484,8 @@ if {num_cgras} >= 2:
                     work_dir=work_dir / "vcgra",
                     repo_root=self.repo_root,
                     max_cycles=max_cycles,
+                    backend=str(jinfo.get("backend") or "auto"),
+                    cache_dir=self.work_root / "verilator_cache",
                 )
                 comparison = compare_against_golden(spec, golden, rtl_res)
                 ok = bool(comparison["passed"])
@@ -1495,6 +1497,7 @@ if {num_cgras} >= 2:
                 case_entry = {
                     "benchmark": resolved_bench,
                     "kernel_name": spec.kernel_name,
+                    "backend": rtl_res.get("backend", "sim"),
                     "status": "pass" if ok else "fail",
                     "passed": ok,
                     "compiled_ii": patch_meta["compiled_ii"],

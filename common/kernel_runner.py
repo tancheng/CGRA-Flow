@@ -576,12 +576,24 @@ prog_path = sys.argv[2]
 layout_path = sys.argv[3]
 out_path = sys.argv[4]
 max_cycles = int(sys.argv[5])
+req_backend = sys.argv[6] if len(sys.argv) > 6 else "auto"
+cache_root = Path(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7] else None
+
+import os, shutil
+if not shutil.which("verilator") and Path("/WORK_REPO/verilator/bin/verilator").is_file():
+    os.environ["PATH"] = "/WORK_REPO/verilator/bin:" + os.environ.get("PATH", "")
 
 sys.path.insert(0, repo_root)
 sys.path.insert(0, str(Path(repo_root) / "VectorCGRA"))
 
 from pymtl3 import *
+from pymtl3.passes.backends.verilog import VerilogVerilatorImportPass
 from pymtl3.passes.sim.PrepareSimPass import b1
+from pymtl3.stdlib.test_utils import config_model_with_cmdline_opts
+try:
+    from pymtl3.stdlib.test_utils.test_helpers import finalize_verilator
+except ImportError:
+    finalize_verilator = lambda th: None
 from VectorCGRA.cgra.CgraRTL import CgraRTL
 from VectorCGRA.fu.flexible.FlexibleFuRTL import FlexibleFuRTL
 from VectorCGRA.fu.single.AdderRTL import AdderRTL
@@ -799,34 +811,77 @@ query_pkts = [
     for addr in range(layout["memory_words"])
 ]
 
-th = Harness(cfg, preload_pkts + kernel_pkts, query_pkts, drain_cycles=16)
-th.elaborate()
-th.apply(DefaultPassGroup())
-th.sim_reset()
+def _run_harness(use_verilator):
+    th = Harness(cfg, preload_pkts + kernel_pkts, query_pkts, drain_cycles=16)
+    if use_verilator:
+        if cache_root is not None:
+            vdir = cache_root / f"cgra_{width}x{height}_d{data_words}_c{ctrl_mem_size}"
+            vdir.mkdir(parents=True, exist_ok=True)
+            os.chdir(str(vdir))
+        th.elaborate()
+        th.dut.set_metadata(
+            VerilogVerilatorImportPass.vl_Wno_list,
+            ["UNSIGNED", "UNOPTFLAT", "WIDTH", "WIDTHCONCAT", "ALWCOMBORDER"],
+        )
+        opts = {
+            "test_verilog": "zeros",
+            "test_yosys_verilog": False,
+            "dump_textwave": False,
+            "dump_vcd": False,
+            "dump_vtb": "",
+        }
+        th = config_model_with_cmdline_opts(th, opts, duts=["dut"])
+    else:
+        th.elaborate()
+    th.apply(DefaultPassGroup())
+    th.sim_reset()
 
-cycles = 0
-complete_cycle = None
-total_budget = max_cycles + len(preload_pkts) + len(kernel_pkts) + len(query_pkts) + 64
-while not th.done() and cycles < total_budget:
-    th.sim_tick()
-    cycles += 1
-    if complete_cycle is None and int(th.collector.complete_seen):
-        complete_cycle = cycles
+    cycles = 0
+    complete_cycle = None
+    total_budget = max_cycles + len(preload_pkts) + len(kernel_pkts) + len(query_pkts) + 64
+    while not th.done() and cycles < total_budget:
+        th.sim_tick()
+        cycles += 1
+        if complete_cycle is None and int(th.collector.complete_seen):
+            complete_cycle = cycles
 
-mem = [None] * layout["memory_words"]
-ret_val = 0
-returned = False
-for rec in th.collector.records:
-    if rec["cmd"] == CMD_LOAD_RESPONSE and rec["addr"] < len(mem):
-        mem[rec["addr"]] = to_int32(rec["data"])
-    elif rec["cmd"] == CMD_COMPLETE:
-        ret_val = to_int32(rec["data"])
-        returned = True
+    mem = [None] * layout["memory_words"]
+    ret_val = 0
+    returned = False
+    for rec in th.collector.records:
+        if rec["cmd"] == CMD_LOAD_RESPONSE and rec["addr"] < len(mem):
+            mem[rec["addr"]] = to_int32(rec["data"])
+        elif rec["cmd"] == CMD_COMPLETE:
+            ret_val = to_int32(rec["data"])
+            returned = True
+
+    done_flag = bool(th.done())
+    if use_verilator:
+        finalize_verilator(th)
+    return done_flag, cycles, complete_cycle, returned, ret_val, mem
+
+has_untranslatable = any("DIV" in o or "REM" in o for o in opcodes) or ("GEP_2D" in opcodes)
+has_verilator = bool(shutil.which("verilator"))
+try_verilator = (req_backend == "verilator") or (req_backend == "auto" and has_verilator and not has_untranslatable)
+
+used_backend = "verilator" if try_verilator else "sim"
+if try_verilator:
+    try:
+        done_flag, cycles, complete_cycle, returned, ret_val, mem = _run_harness(True)
+    except Exception as exc:
+        if req_backend == "verilator":
+            raise
+        print(f"verilator fallback to sim: {exc}", file=sys.stderr, flush=True)
+        used_backend = "sim"
+        done_flag, cycles, complete_cycle, returned, ret_val, mem = _run_harness(False)
+else:
+    done_flag, cycles, complete_cycle, returned, ret_val, mem = _run_harness(False)
 
 res = {
     "simulator": "vectorcgra",
-    "done": bool(th.done()),
-    "timed_out": not bool(th.done()),
+    "backend": used_backend,
+    "done": done_flag,
+    "timed_out": not done_flag,
     "cycles": complete_cycle if complete_cycle is not None else cycles,
     "total_cycles": cycles,
     "returned": returned,
@@ -845,8 +900,15 @@ def run_vectorcgra_rtl_simulation(
     repo_root: Path,
     max_cycles: int = 1200,
     timeout_seconds: int = 600,
+    backend: str = "auto",
+    cache_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Runs patched_yaml on VectorCGRA CgraRTL in an isolated subprocess."""
+    """Runs patched_yaml on VectorCGRA CgraRTL in an isolated subprocess.
+
+    ``backend='auto'`` uses a shared Verilator build cache under ``cache_dir``
+    when Verilator is available and the kernel uses only translatable FUs,
+    falling back seamlessly to pure-Python PyMTL3 simulation otherwise.
+    """
     work_dir.mkdir(parents=True, exist_ok=True)
     layout_path = work_dir / "memory.json"
     layout_path.write_text(json.dumps(spec.to_memory_layout_dict()), encoding="utf-8")
@@ -855,8 +917,19 @@ def run_vectorcgra_rtl_simulation(
     script_path.write_text(_VCGRA_SUBPROCESS_SCRIPT, encoding="utf-8")
     out_path = work_dir / "vcgra_result.json"
 
+    cmd = [
+        sys.executable,
+        str(script_path),
+        str(repo_root),
+        str(patched_yaml),
+        str(layout_path),
+        str(out_path),
+        str(max_cycles),
+        str(backend or "auto"),
+        str(cache_dir.resolve()) if cache_dir is not None else "",
+    ]
     proc = subprocess.run(
-        [sys.executable, str(script_path), str(repo_root), str(patched_yaml), str(layout_path), str(out_path), str(max_cycles)],
+        cmd,
         cwd=str(work_dir),
         capture_output=True,
         text=True,

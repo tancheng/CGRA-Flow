@@ -860,26 +860,31 @@ def _run_harness(use_verilator):
         finalize_verilator(th)
     return done_flag, cycles, complete_cycle, returned, ret_val, mem
 
-has_untranslatable = any("DIV" in o or "REM" in o for o in opcodes) or ("GEP_2D" in opcodes)
 has_verilator = bool(shutil.which("verilator"))
-try_verilator = (req_backend == "verilator") or (req_backend == "auto" and has_verilator and not has_untranslatable)
+try_verilator = (req_backend == "verilator") or (req_backend == "auto" and has_verilator)
 
 used_backend = "verilator" if try_verilator else "sim"
+fallback_reason = None
 if try_verilator:
     try:
         done_flag, cycles, complete_cycle, returned, ret_val, mem = _run_harness(True)
     except Exception as exc:
         if req_backend == "verilator":
             raise
-        print(f"verilator fallback to sim: {exc}", file=sys.stderr, flush=True)
+        reason = f"Verilator failed, fell back to PyMTL3 sim: {type(exc).__name__}: {str(exc)[:300]}"
+        print(reason, file=sys.stderr, flush=True)
         used_backend = "sim"
+        fallback_reason = reason
         done_flag, cycles, complete_cycle, returned, ret_val, mem = _run_harness(False)
 else:
+    if req_backend == "auto" and not has_verilator:
+        fallback_reason = "verilator binary not found on PATH; used PyMTL3 sim."
     done_flag, cycles, complete_cycle, returned, ret_val, mem = _run_harness(False)
 
 res = {
     "simulator": "vectorcgra",
     "backend": used_backend,
+    "fallback_reason": fallback_reason,
     "done": done_flag,
     "timed_out": not done_flag,
     "cycles": complete_cycle if complete_cycle is not None else cycles,

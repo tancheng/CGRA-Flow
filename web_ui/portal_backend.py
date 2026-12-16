@@ -1498,6 +1498,7 @@ if {num_cgras} >= 2:
                     "benchmark": resolved_bench,
                     "kernel_name": spec.kernel_name,
                     "backend": rtl_res.get("backend", "sim"),
+                    "fallback_reason": rtl_res.get("fallback_reason"),
                     "status": "pass" if ok else "fail",
                     "passed": ok,
                     "compiled_ii": patch_meta["compiled_ii"],

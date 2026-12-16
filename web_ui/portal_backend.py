@@ -1300,12 +1300,20 @@ if {num_cgras} >= 2:
                     src_path = cand
                     break
         if src_path is None:
-            if any(c.is_file() and c.suffix.lower() == ".mlir" for c in bdir.iterdir()):
-                raise ValueError(
-                    f"Benchmark '{bench_name}' was uploaded as MLIR without C/C++ source; "
-                    "Golden-compared simulation and RTL verification require C/C++ source."
-                )
-            src_path = self._find_benchmark_source(bench_name)
+            try:
+                src_path = self._find_benchmark_source(bench_name)
+            except FileNotFoundError:
+                if any(
+                    c.is_file()
+                    and c.suffix.lower() == ".mlir"
+                    and c.name not in ("kernel.mlir", "kernel-mapping.mlir")
+                    for c in bdir.iterdir()
+                ):
+                    raise ValueError(
+                        f"Benchmark '{bench_name}' was uploaded as MLIR without C/C++ source; "
+                        "Golden-compared simulation and RTL verification require C/C++ source."
+                    )
+                raise
         elif src_path.suffix.lower() == ".mlir":
             raise ValueError(
                 f"Benchmark '{bench_name}' is MLIR-only ({src_path.name}); "

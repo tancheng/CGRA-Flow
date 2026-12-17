@@ -17,6 +17,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -915,7 +916,7 @@ def run_vectorcgra_rtl_simulation(
     work_dir: Path,
     repo_root: Path,
     max_cycles: int = 1200,
-    timeout_seconds: int = 600,
+    timeout_seconds: int = 1200,
     backend: str = "auto",
     cache_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
@@ -944,15 +945,28 @@ def run_vectorcgra_rtl_simulation(
         str(backend or "auto"),
         str(cache_dir.resolve()) if cache_dir is not None else "",
     ]
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         cmd,
         cwd=str(work_dir),
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=timeout_seconds,
+        start_new_session=True,
     )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired as exc:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.communicate()
+        raise RuntimeError(
+            f"VectorCGRA RTL simulation timed out after {timeout_seconds}s"
+        ) from exc
+
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip()
+        err = (stderr or stdout or "").strip()
         raise RuntimeError(f"VectorCGRA RTL simulation failed: {err[-1200:]}")
 
     return json.loads(out_path.read_text(encoding="utf-8"))

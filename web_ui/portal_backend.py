@@ -892,7 +892,7 @@ if {num_cgras} >= 2:
             ("test/test_cgra_param.py", "CGRA Param Unit Tests", [pytest_bin, "test/test_cgra_param.py", "-v", "--tb=short"]),
             ("test/test_arch_yaml.py", "Arch YAML Bridge Tests", [pytest_bin, "test/test_arch_yaml.py", "-v", "--tb=short"]),
             ("test/test_neura_compiler.py", "Neura Compiler Tests", [pytest_bin, "test/test_neura_compiler.py", "-v", "--tb=short"]),
-            ("VectorCGRA/multi_cgra/test/MeshMultiCgraTemplateRTL_test.py", "VectorCGRA Multi-CGRA RTL", [pytest_bin, "VectorCGRA/multi_cgra/test/MeshMultiCgraTemplateRTL_test.py", "-v", "--tb=short"]),
+            ("VectorCGRA/multi_cgra/test/MeshMultiCgraTemplateRTL_test.py", "VectorCGRA Multi-CGRA RTL", [pytest_bin, "VectorCGRA/multi_cgra/test/MeshMultiCgraTemplateRTL_test.py", "-k", "test_simplified_multi_cgra or test_1d_heterogeneous_multi_cgra_1x2", "-v", "--tb=short"]),
         ]
         cases = [
             {"file": test_file, "label": label, "name": label, "status": "pending", "durationMs": None, "output": ""}

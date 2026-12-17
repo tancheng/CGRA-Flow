@@ -670,7 +670,7 @@ class Harness(Component):
             cfg["data_mem_size_global"], cfg["data_mem_size_per_bank"],
             cfg["num_banks_per_cgra"], cfg["num_registers_per_reg_bank"],
             cfg["ctrl_mem_size"], 0, True,
-            FlexibleFuRTL, cfg["fu_list"], "Mesh",
+            FlexibleFuRTL, cfg["fu_list"], cfg["cgra_topology"],
             cfg["controller2addr_map"], cfg["idTo2d_map"],
             is_multi_cgra=False,
         )
@@ -747,7 +747,17 @@ data_mem_size_global = per_cgra * num_cgras
 ctrl_mem_size = max(32, next_pow2(ii + 1))
 # Neura allocates 4 register banks x 8 regs = 32 regs ($0..$7, $8..$15, ...).
 num_registers_per_reg_bank = 8
-num_tile_inports = num_tile_outports = 4
+_diag_ports = {"NORTHWEST", "NORTHEAST", "SOUTHEAST", "SOUTHWEST"}
+uses_diag_links = any(
+    str(o.get("operand", "")).upper() in _diag_ports
+    for core in arr.get("cores", [])
+    for entry in core.get("entries", [])
+    for inst in entry.get("instructions", [])
+    for op in inst.get("operations", [])
+    for o in (op.get("src_operands", []) + op.get("dst_operands", []))
+)
+cgra_topology = "KingMesh" if uses_diag_links else "Mesh"
+num_tile_inports = num_tile_outports = 8 if uses_diag_links else 4
 num_fu_inports, num_fu_outports = 4, 2
 num_tiles = width * height
 
@@ -762,6 +772,7 @@ IntraCgraPktType = mk_intra_cgra_pkt(num_cgra_columns, num_cgra_rows, num_tiles,
 
 cfg = {
     "fu_list": fu_list, "width": width, "height": height, "ii": ii,
+    "cgra_topology": cgra_topology,
     "num_cgra_columns": num_cgra_columns, "num_cgra_rows": num_cgra_rows,
     "ctrl_mem_size": ctrl_mem_size,
     "data_mem_size_global": data_mem_size_global,
@@ -818,7 +829,8 @@ def _run_harness(use_verilator):
         th = Harness(cfg, preload_pkts + kernel_pkts, query_pkts, drain_cycles=16)
         if use_verilator:
             if cache_root is not None:
-                vdir = cache_root / f"cgra_{width}x{height}_d{data_words}_c{ctrl_mem_size}"
+                topo_tag = "" if cgra_topology == "Mesh" else f"_{cgra_topology.lower()}"
+                vdir = cache_root / f"cgra_{width}x{height}{topo_tag}_d{data_words}_c{ctrl_mem_size}"
                 vdir.mkdir(parents=True, exist_ok=True)
                 lock_fh = open(vdir / ".verilator.lock", "w")
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)

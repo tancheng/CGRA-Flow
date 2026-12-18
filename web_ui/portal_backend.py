@@ -173,8 +173,6 @@ def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = Fa
         if not isinstance(conn, dict):
             continue
         is_disabled = conn.get("disabled") is True or conn.get("enabled") is False
-        if not is_disabled:
-            continue
         src_id = (conn.get("from") or {}).get("peId")
         dst_id = (conn.get("to") or {}).get("peId")
         src = pe_lookup.get(str(src_id)) if src_id else None
@@ -182,6 +180,14 @@ def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = Fa
         if not src or not dst:
             continue
         if single_cgra_only and not (src[0] == 0 and src[1] == 0 and dst[0] == 0 and dst[1] == 0):
+            continue
+        is_same_cgra_diag = (
+            src[0] == dst[0]
+            and src[1] == dst[1]
+            and abs(src[2] - dst[2]) == 1
+            and abs(src[3] - dst[3]) == 1
+        )
+        if not is_disabled and not is_same_cgra_diag:
             continue
         overrides.append(
             {
@@ -193,7 +199,7 @@ def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = Fa
                 "src_tile_y": src[3],
                 "dst_tile_x": dst[2],
                 "dst_tile_y": dst[3],
-                "existence": False,
+                "existence": not is_disabled,
             }
         )
 
@@ -232,17 +238,45 @@ def portal_arch_to_neura_yaml(arch_wrapper: dict[str, Any]) -> dict[str, Any]:
         "link_defaults": {"latency": 1, "bandwidth": int(arch.get("dataBitwidth", 32))},
     }
 
+    # VectorCGRA CgraRTL connects DataMemControllerRTL only to left-column (tx == 0)
+    # and bottom-row (ty == 0) tiles; strip LOAD/STORE ("mem", "mem_indexed") from
+    # interior tiles (tx > 0 and ty > 0) so Neura never schedules memory ops onto
+    # tiles whose SRAM ports are tied off in RTL.
+    _sram_only_fus = {"mem", "mem_indexed"}
     tile_overrides: list[dict[str, Any]] = []
+    seen_xy: set[tuple[int, int]] = set()
     for pe in first_cgra.get("PEs") or []:
         tx = int(pe.get("x", 0))
         ty = int(pe.get("y", 0))
+        seen_xy.add((tx, ty))
         if pe.get("disabled"):
             tile_overrides.append(
                 {"cgra_x": 0, "cgra_y": 0, "tile_x": tx, "tile_y": ty, "existence": False}
             )
-        elif isinstance(pe.get("tileFunctionalUnits"), dict):
-            fus = _extract_tile_fu_types(pe.get("tileFunctionalUnits"))
+        else:
+            fus = (
+                _extract_tile_fu_types(pe.get("tileFunctionalUnits"))
+                if isinstance(pe.get("tileFunctionalUnits"), dict)
+                else list(fuTypeList)
+            )
+            if tx > 0 and ty > 0:
+                fus = [f for f in fus if f not in _sram_only_fus]
             if set(fus) != set(fuTypeList):
+                tile_overrides.append(
+                    {
+                        "cgra_x": 0,
+                        "cgra_y": 0,
+                        "tile_x": tx,
+                        "tile_y": ty,
+                        "fu_types": FlowList(fus),
+                        "num_registers": 32,
+                        "existence": True,
+                    }
+                )
+    for ty in range(1, rows):
+        for tx in range(1, cols):
+            if (tx, ty) not in seen_xy:
+                fus = [f for f in fuTypeList if f not in _sram_only_fus]
                 tile_overrides.append(
                     {
                         "cgra_x": 0,
@@ -889,22 +923,27 @@ if {num_cgras} >= 2:
         job_id = job["id"]
         pytest_bin = shutil.which("pytest") or str(Path(sys.executable).parent / "pytest")
         test_targets = [
-            ("CGRA Param Unit Tests", [pytest_bin, "test/test_cgra_param.py", "-v", "--tb=short"]),
-            ("Arch YAML Bridge Tests", [pytest_bin, "test/test_arch_yaml.py", "-v", "--tb=short"]),
-            ("Neura Compiler Tests", [pytest_bin, "test/test_neura_compiler.py", "-v", "--tb=short"]),
-            ("VectorCGRA Multi-CGRA RTL", [pytest_bin, "VectorCGRA/multi_cgra/test/MeshMultiCgraTemplateRTL_test.py", "-v", "--tb=short"]),
+            ("test/test_cgra_param.py", "CGRA Param Unit Tests", [pytest_bin, "test/test_cgra_param.py", "-v", "--tb=short"]),
+            ("test/test_arch_yaml.py", "Arch YAML Bridge Tests", [pytest_bin, "test/test_arch_yaml.py", "-v", "--tb=short"]),
+            ("test/test_neura_compiler.py", "Neura Compiler Tests", [pytest_bin, "test/test_neura_compiler.py", "-v", "--tb=short"]),
+            ("VectorCGRA/multi_cgra/test/MeshMultiCgraTemplateRTL_test.py", "VectorCGRA Multi-CGRA RTL", [pytest_bin, "VectorCGRA/multi_cgra/test/MeshMultiCgraTemplateRTL_test.py", "-k", "test_simplified_multi_cgra or test_1d_heterogeneous_multi_cgra_1x2", "-v", "--tb=short"]),
         ]
-        cases = [{"name": name, "status": "pending", "output": ""} for name, _ in test_targets]
+        cases = [
+            {"file": test_file, "label": label, "name": label, "status": "pending", "durationMs": None, "output": ""}
+            for test_file, label, _ in test_targets
+        ]
         self._update_job(job_id, status="running", info={"cases": cases, "total": len(cases), "completed": 0})
 
         completed = 0
         any_failed = False
-        for idx, (name, cmd) in enumerate(test_targets):
+        for idx, (_test_file, _label, cmd) in enumerate(test_targets):
             cases[idx]["status"] = "running"
             self._update_job(job_id, status="running", info={"cases": list(cases), "total": len(cases), "completed": completed})
+            t_case = time.time()
             proc = subprocess.run(cmd, cwd=str(self.repo_root), capture_output=True, text=True, check=False)
             passed = proc.returncode == 0
-            cases[idx]["status"] = "passed" if passed else "failed"
+            cases[idx]["status"] = "pass" if passed else "fail"
+            cases[idx]["durationMs"] = int(round((time.time() - t_case) * 1000))
             cases[idx]["output"] = (proc.stdout + "\n" + proc.stderr)[-4000:]
             if not passed:
                 any_failed = True

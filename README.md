@@ -20,7 +20,18 @@ User Interface Snapshot/Demo
 
 https://github.com/user-attachments/assets/00a85a5a-26ad-4f2d-b4f7-4384a32dfc4e
 
-An online demo of the web UI is available at https://cgra-flow.vercel.app (click "Try as Guest", no sign-up needed). It supports visual architecture design, built-in and custom C/C++/MLIR kernel compilation & mapping, DFG/instruction visualization, PyMTL3 RTL component tests, SystemVerilog generation, and **Bring-Your-Own GitHub Actions** synthesis/layout dispatch ([setup template](templates/github-actions-runner/README.md)). The web UI source is at [tancheng/cgra-flow-ui](https://github.com/tancheng/cgra-flow-ui). To run the full offline RTL-to-GDSII flow locally, use the Docker image below.
+An online demo of the web UI is available at https://cgra-flow.vercel.app (click "Try as Guest", no sign-up needed). It supports visual architecture design, built-in and custom C/C++/MLIR kernel compilation & mapping, DFG/instruction visualization, **Zeonica cycle-accurate dataflow simulation with a per-cycle trace viewer**, PyMTL3 RTL component tests, SystemVerilog generation, and **Bring-Your-Own GitHub Actions** synthesis/layout dispatch ([setup template](templates/github-actions-runner/README.md)). The web UI source is at [tancheng/cgra-flow-ui](https://github.com/tancheng/cgra-flow-ui). To run the full offline RTL-to-GDSII flow locally, use the Docker image below.
+
+### Web UI Workflow
+| Tab | What you can do |
+|---|---|
+| **1. Design** | Edit single or heterogeneous multi-CGRA arrays (per-CGRA size, per-tile FUs, links, 8/16/32-bit), or ask the **AI Assistant**. With **Agent Loop** on, the assistant can apply an architecture, write a C/C++ kernel, map it, and simulate it on its own. |
+| **2. Mapping** | Compile built-in benchmarks or an uploaded `.c`/`.cpp`/`.mlir` kernel with Neura; inspect the DFG and animate the modulo schedule. |
+| **3. Simulation & Verification** | Run the mapped kernel on [Zeonica](https://github.com/sarchlab/zeonica) and compare it with a native C/C++ Golden; replay the cycle-by-cycle trace. **Run Tests** checks every mapped kernel on VectorCGRA RTL (Verilator, with PyMTL3 fallback) and runs the pytest suite. Generate SystemVerilog. |
+| **4. Layout** | Area/power (CACTI + Yosys `slang` + OpenSTA) and OpenROAD place & route with six layout views. |
+| **5. Stats** | Usage statistics. |
+
+See [doc/simulation/SIMULATION_AND_VERIFICATION.md](doc/simulation/SIMULATION_AND_VERIFICATION.md) for how simulation and verification work, custom inputs, the job API, and measured runs.
 
 ### AI Agent / MCP Server Integration
 CGRA-Flow includes a zero-dependency **MCP server** (`web_ui/mcp_server.py`) and an agent co-design skill ([`skills/cgra-codesign/SKILL.md`](skills/cgra-codesign/SKILL.md)) so AI coding agents can drive CGRA architecture exploration, mapping, verification, and synthesis programmatically.
@@ -30,7 +41,7 @@ Docker
 --------------------------------------------------------
 | Image | Purpose |
 |---|---|
-| `ghcr.io/tancheng/cgra-flow:local-web-ui` | **Recommended**: Full offline Web UI + Neura + VectorCGRA + CACTI + Yosys (`slang`) + OpenSTA + OpenROAD |
+| `ghcr.io/tancheng/cgra-flow:local-web-ui` | **Recommended**: Full offline Web UI + Neura + Zeonica + VectorCGRA + Verilator + CACTI + Yosys (`slang`) + OpenSTA + OpenROAD |
 | `cgra/neura-flow:latest` | Headless CLI development container (also see [Docker Hub tags](https://hub.docker.com/r/cgra/cgra-flow/tags)) |
 
 The Neura ASPLOS artifact is available on the [neura-asplos-ae](https://github.com/tancheng/CGRA-Flow/tree/neura-asplos-ae) branch.
@@ -39,7 +50,7 @@ The Neura ASPLOS artifact is available on the [neura-asplos-ae](https://github.c
 > **Physical Layout (OpenROAD) Memory & Runtime**: With Yosys's native `slang` frontend and `nangate45`, a compact 16-bit 2×2 CGRA completes full RTL-to-GDSII P&R in **~5.6 GB peak RAM** (and a 32-bit slim 2×2 CGRA in **~11.5 GB peak RAM**), easily fitting on a 16–32 GB laptop. Larger full-FU arrays or `asap7` (7 nm) require ≥64 GB RAM. See [doc/layout/OPENROAD_LAYOUT.md](doc/layout/OPENROAD_LAYOUT.md) for verified timings, multi-view layout outputs, and headless `tools/rtl2layout.sh` usage.
 
 ### Local Web UI (Recommended — Mac / Linux / Windows, no X11 needed)
-Run the full-toolchain offline Web UI (Design, Neura Mapping, VectorCGRA RTL Tests & SVerilog, CACTI/Yosys Synthesis, and OpenROAD Layout) in one command:
+Run the full-toolchain offline Web UI (Design, Neura Mapping, Zeonica Simulation, VectorCGRA RTL Verification & SVerilog, CACTI/Yosys Synthesis, and OpenROAD Layout) in one command:
 ```sh
 docker pull --platform linux/amd64 ghcr.io/tancheng/cgra-flow:local-web-ui
 docker run --rm --platform linux/amd64 -p 127.0.0.1:8080:8080 ghcr.io/tancheng/cgra-flow:local-web-ui

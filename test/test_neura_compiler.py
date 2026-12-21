@@ -17,6 +17,7 @@ from common.neura_compiler import (
     NeuraCompiler,
     NeuraCompilerError,
     NeuraToolchain,
+    direction_to_delta,
     parse_instructions_yaml_to_schedule,
     parse_kernels_from_llvm_ir,
     parse_mapping_info_from_mlir,
@@ -167,6 +168,41 @@ def test_parse_instructions_yaml_to_schedule():
     assert sched["links"]["1"]["2"] == [3]
     # Tile 2 (2,0) -> NORTH -> Tile 6 (2,1) at cycle 4
     assert sched["links"]["2"]["6"] == [4]
+
+
+def test_skip_link_ports_in_link_schedule():
+    assert direction_to_delta("X2Y0") == (2, 0)
+    assert direction_to_delta("x-2y1") == (-2, 1)
+    assert direction_to_delta("NORTHEAST") == (1, 1)
+    assert direction_to_delta("$3") is None
+
+    op = {
+        "opcode": "DATA_MOV",
+        "id": 7,
+        "time_step": 2,
+        "invalid_iterations": 0,
+        "src_operands": [{"operand": "X-2Y0", "color": "RED"}],
+        "dst_operands": [{"operand": "X2Y0", "color": "RED"}],
+    }
+    yaml_data = {
+        "array_config": {
+            "columns": 3,
+            "rows": 3,
+            "compiled_ii": 3,
+            "cores": [
+                {
+                    "column": 0,
+                    "row": 1,
+                    "core_id": "3",
+                    "entries": [{"entry_id": "entry0", "instructions": [
+                        {"index_per_ii": 2, "operations": [op]}]}],
+                }
+            ],
+        }
+    }
+    sched = parse_instructions_yaml_to_schedule(yaml_data)
+    # Tile 3 (0,1) -> X2Y0 -> Tile 5 (2,1) at cycle 2
+    assert sched["links"]["3"]["5"] == [2]
 
 
 # ---------------------------------------------------------------------------

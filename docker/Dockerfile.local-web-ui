@@ -40,6 +40,17 @@ RUN /WORK_REPO/venv/bin/pip install --no-cache-dir \
         git+https://github.com/cornell-brg/pymtl3-net.git@f843934 \
     && git -C /WORK_REPO/CGRA-Flow/VectorCGRA fetch --depth 1 origin "${VECTORCGRA_REF}" \
     && git -C /WORK_REPO/CGRA-Flow/VectorCGRA checkout --force FETCH_HEAD
+# Pin the Neura compiler (dataflow) to CGRA-Flow's submodule commit (pass
+# --build-arg DATAFLOW_REF=$(git rev-parse HEAD:dataflow)) and rebuild its C++
+# tools against the image's LLVM. An empty ref keeps the base image's build.
+ARG DATAFLOW_REF=
+COPY tools/cmake /WORK_REPO/CGRA-Flow/tools/cmake
+RUN if [ -n "${DATAFLOW_REF}" ]; then \
+        git -C /WORK_REPO/CGRA-Flow/dataflow fetch origin "${DATAFLOW_REF}" \
+        && git -C /WORK_REPO/CGRA-Flow/dataflow checkout --force FETCH_HEAD \
+        && git -C /WORK_REPO/CGRA-Flow/dataflow submodule update --init --recursive \
+        && DATAFLOW_CPP_ONLY=1 /WORK_REPO/CGRA-Flow/tools/build_dataflow.sh; \
+    fi
 RUN rm -rf /WORK_REPO/CGRA-Flow/Rtl2Layout.sh /WORK_REPO/CGRA-Flow/scripts
 
 EXPOSE 8080

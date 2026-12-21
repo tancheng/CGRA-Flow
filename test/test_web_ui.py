@@ -8,6 +8,8 @@ import threading
 import urllib.request
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -328,3 +330,50 @@ def test_tool_runners_cacti_yosys_and_openroad(tmp_path: Path):
     sv2v_cfg_text = dst_cfg_sv2v.read_text(encoding="utf-8")
     assert "export SYNTH_HDL_FRONTEND =\n" in sv2v_cfg_text
     assert "SYNTH_HDL_FRONTEND = slang" not in sv2v_cfg_text
+
+
+def _grid_arch(rows: int, cols: int, topology: str, connections: list[dict]) -> dict:
+    return {
+        "architecture": {
+            "CGRAs": [{
+                "x": 0, "y": 0, "perCgraRows": rows, "perCgraColumns": cols,
+                "intraTopology": topology,
+                "PEs": [{"id": f"pe-{x}-{y}", "x": x, "y": y} for y in range(rows) for x in range(cols)],
+            }],
+            "PEConnections": connections,
+        }
+    }
+
+
+def _conn(src: tuple[int, int], dst: tuple[int, int], bidirectional: bool = True) -> dict:
+    return {
+        "source": {"peId": f"pe-{src[0]}-{src[1]}", "direction": "skip"},
+        "destination": {"peId": f"pe-{dst[0]}-{dst[1]}", "direction": "skip"},
+        "bidirectional": bidirectional,
+    }
+
+
+def test_skip_links_are_exported_to_neura_and_vectorcgra():
+    arch = _grid_arch(3, 3, "Mesh", [_conn((0, 0), (2, 0)), _conn((0, 1), (2, 1), bidirectional=False)])
+
+    neura = portal_arch_to_neura_yaml(arch)
+    links = {(ov["src_tile_x"], ov["src_tile_y"], ov["dst_tile_x"], ov["dst_tile_y"]): ov["existence"]
+             for ov in neura["link_overrides"]}
+    assert links == {(0, 0, 2, 0): True, (2, 0, 0, 0): True, (0, 1, 2, 1): True}
+
+    vcgra = portal_arch_to_vector_cgra_yaml(arch)
+    assert vcgra["cgra_defaults"]["base_topology"] == "mesh"
+    assert len(vcgra["link_overrides"]) == 3
+    assert portal_arch_to_vector_cgra_yaml(_grid_arch(3, 3, "King_Mesh", []))["cgra_defaults"]["base_topology"] == "king_mesh"
+
+
+def test_too_many_links_on_a_tile_is_rejected_at_export():
+    # Mesh corner (0,0) of a 4x4: E and N are used and W/S are reserved, so
+    # four skip links fill its 8 ports and a fifth one does not fit.
+    skips = [_conn((0, 0), (2, 0)), _conn((0, 0), (0, 2)), _conn((0, 0), (2, 2)), _conn((0, 0), (3, 3))]
+    portal_arch_to_neura_yaml(_grid_arch(4, 4, "Mesh", skips))
+
+    arch = _grid_arch(4, 4, "Mesh", skips + [_conn((0, 0), (2, 1))])
+    for convert in (portal_arch_to_neura_yaml, portal_arch_to_vector_cgra_yaml):
+        with pytest.raises(ValueError, match=r"Tile \(0, 0\) needs 9 ports"):
+            convert(arch)

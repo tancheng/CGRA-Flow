@@ -398,9 +398,11 @@ def test_tile_ports_use_each_cgra_size():
     assert vcgra["cgra_overrides"] == [{"cgra_x": 1, "cgra_y": 0, "rows": 4, "columns": 4}]
 
 
-def test_ring_base_links_count_only_boundary_tiles():
-    from common.tile_ports import base_links
-
-    links = base_links(3, 3, "ring")
-    assert not any(src == (1, 1) for src, _ in links)
-    assert ((0, 1), (1, 1)) in links
+def test_ring_counts_as_mesh_in_both_exporters():
+    # A 5x5 ring is a mesh in VectorCGRA, so the center tile has four base
+    # ports and five skip links make nine, for both exporters.
+    five = [_conn((2, 2), d, bidirectional=False) for d in [(0, 0), (4, 0), (0, 4), (4, 4), (0, 2)]]
+    for convert in (portal_arch_to_neura_yaml, portal_arch_to_vector_cgra_yaml):
+        with pytest.raises(ValueError, match=r"Tile \(2, 2\) needs 9 ports"):
+            convert(_grid_arch(5, 5, "Ring", five))
+        convert(_grid_arch(5, 5, "Ring", five[:4]))

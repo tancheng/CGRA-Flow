@@ -6,6 +6,14 @@ the data memory and inter-CGRA connections. Links between non-adjacent tiles
 ("skip links") can only take the remaining ports. Neura (`Architecture::
 verifyTilePorts`) and VectorCGRA (`ParamCGRA.finalizeLinks`) apply the same rule,
 so a design is rejected the same way when it is exported, mapped, or simulated.
+
+The check follows the hardware VectorCGRA builds, so Neura can be laxer:
+- A ring counts as a mesh. VectorCGRA has no ring inside a CGRA and builds a
+  mesh for it; Neura's ring has fewer links.
+- Links to a disabled tile still count. VectorCGRA keeps a disabled tile in the
+  fabric with its links, so their ports stay taken on the neighbors; Neura
+  drops those links.
+Anything this check accepts, Neura accepts too.
 """
 
 from __future__ import annotations
@@ -28,8 +36,8 @@ def port_name(dx: int, dy: int) -> str:
 def base_links(rows: int, cols: int, topology: str) -> set[tuple[tuple[int, int], tuple[int, int]]]:
     """Directed links of the base topology of one CGRA.
 
-    A mesh links cardinal neighbors, a king mesh adds diagonals, and a ring
-    links only from boundary tiles (as Neura builds it).
+    A mesh links cardinal neighbors and a king mesh adds diagonals. A ring
+    counts as a mesh, the hardware VectorCGRA builds for it.
     """
     steps = [(1, 0), (-1, 0), (0, 1), (0, -1)]
     if topology == "king_mesh":
@@ -37,8 +45,6 @@ def base_links(rows: int, cols: int, topology: str) -> set[tuple[tuple[int, int]
     links = set()
     for y in range(rows):
         for x in range(cols):
-            if topology == "ring" and not (x in (0, cols - 1) or y in (0, rows - 1)):
-                continue
             for dx, dy in steps:
                 if 0 <= x + dx < cols and 0 <= y + dy < rows:
                     links.add(((x, y), (x + dx, y + dy)))

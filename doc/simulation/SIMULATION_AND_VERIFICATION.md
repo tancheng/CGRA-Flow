@@ -91,7 +91,7 @@ The Zeonica runner is a static Go binary (`tools/zeonica_runner/main.go`, prebui
 Every successfully mapped kernel gets its own row. Each kernel is translated to configuration packets by `VectorCGRA/validation/script_generator.py`, loaded into `CgraRTL`, executed until its `RETURN`, and read back for comparison with the Golden.
 
 - **Backend**: `auto` uses Verilator when it is available and caches the compiled model per array size under `build/web_ui/verilator_cache` (shared across jobs, protected by a file lock). If Verilator is missing or the build fails, it falls back to pure-Python PyMTL3 simulation. The row then shows an orange **PyMTL3 (fallback)** chip; hover or focus it to see the reason.
-- **Diagonal ports not supported yet**: a kernel that routes through `NORTHWEST`/`NORTHEAST`/`SOUTHEAST`/`SOUTHWEST` (KingMesh links) fails RTL verification with "diagonal (KingMesh) ports not supported", because `script_generator.py` only maps the four cardinal ports. Zeonica simulation still works for these kernels.
+- **Diagonal ports (KingMesh)**: if any operand uses `NORTHWEST`/`NORTHEAST`/`SOUTHEAST`/`SOUTHWEST`, the runner builds an 8-port `"KingMesh"` `CgraRTL` and passes `num_tile_ports=8` to `script_generator.py`; otherwise it builds a 4-port `"Mesh"`. The Verilator cache keeps the two apart. Measured on 4×4 KingMesh mappings (pure-Python RTL vs Golden): fir, relu, axpy and gemv PASS.
 - **Runtime**: pure-Python simulation of a 4×4 `CgraRTL` takes about 2.5–6 minutes per kernel on a laptop. Use a 2×2 array for quick checks.
 - **Measured run**: `my_axpy.cpp` on 4×4 — PASS, 0 mismatched words, return value 180, 296 cycles to `RETURN`.
 

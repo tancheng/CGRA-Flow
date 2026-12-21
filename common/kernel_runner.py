@@ -757,12 +757,6 @@ uses_diag_links = any(
     for op in inst.get("operations", [])
     for o in (op.get("src_operands", []) + op.get("dst_operands", []))
 )
-if uses_diag_links:
-    # VectorCGRA's packet generator (validation/script_generator.py) maps only
-    # NORTH/SOUTH/WEST/EAST ports, so stop here with a clear message instead of
-    # failing inside makeVectorCGRAPkts().
-    sys.exit("RTL verification does not support diagonal (KingMesh) ports yet: "
-             "VectorCGRA's packet generator only maps NORTH/SOUTH/WEST/EAST.")
 cgra_topology = "KingMesh" if uses_diag_links else "Mesh"
 num_tile_inports = num_tile_outports = 8 if uses_diag_links else 4
 num_fu_inports, num_fu_outports = 4, 2
@@ -818,6 +812,7 @@ factory = ScriptFactory(
     CMD_LAUNCH_input=CMD_LAUNCH, DataType=DataType, B1Type=b1, B2Type=b2,
     RegIdxType=RegIdxType, CtrlAddrType=CtrlAddrType,
     DataAddrType=DataAddrType, num_registers_per_reg_bank=num_registers_per_reg_bank,
+    num_tile_ports=num_tile_inports,
 )
 per_tile = factory.makeVectorCGRAPkts()
 kernel_pkts = []

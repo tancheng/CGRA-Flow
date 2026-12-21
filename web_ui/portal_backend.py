@@ -227,19 +227,45 @@ def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = Fa
     return overrides
 
 
-def _check_tile_ports(rows: int, cols: int, topology: str, link_overrides: list[dict[str, Any]]) -> None:
+def _cgra_dims(arch: dict[str, Any], rows: int, cols: int) -> dict[tuple[int, int], tuple[int, int]]:
+    """Rows and columns of each CGRA, falling back to the defaults."""
+    dims = {}
+    for cg in arch.get("CGRAs") or []:
+        cx, cy = int(cg.get("x", 0)), int(cg.get("y", 0))
+        dims[(cx, cy)] = (int(cg.get("perCgraRows", rows)), int(cg.get("perCgraColumns", cols)))
+    return dims
+
+
+def _check_tile_ports(
+    rows: int,
+    cols: int,
+    topology: str,
+    link_overrides: list[dict[str, Any]],
+    cgra_dims: dict[tuple[int, int], tuple[int, int]] | None = None,
+) -> None:
     """Raises ValueError when a tile of any CGRA needs more than 8 ports.
 
+    Each CGRA is checked with its own size (`cgra_dims`, default rows x cols).
     Only links inside one CGRA count; links between CGRAs use the reserved
     edge-facing ports.
     """
-    per_cgra: dict[tuple[int, int], set] = {(0, 0): base_links(rows, cols, topology)}
+    dims = dict(cgra_dims or {(0, 0): (rows, cols)})
+    per_cgra: dict[tuple[int, int], set] = {}
+
+    def links_of(cgra: tuple[int, int]) -> set:
+        if cgra not in per_cgra:
+            r, c = dims.setdefault(cgra, (rows, cols))
+            per_cgra[cgra] = base_links(r, c, topology)
+        return per_cgra[cgra]
+
+    for cgra in dims:
+        links_of(cgra)
     for ov in link_overrides:
         src_cgra = (int(ov.get("src_cgra_x", 0)), int(ov.get("src_cgra_y", 0)))
         dst_cgra = (int(ov.get("dst_cgra_x", 0)), int(ov.get("dst_cgra_y", 0)))
         if src_cgra != dst_cgra:
             continue
-        links = per_cgra.setdefault(src_cgra, base_links(rows, cols, topology))
+        links = links_of(src_cgra)
         link = ((int(ov["src_tile_x"]), int(ov["src_tile_y"])), (int(ov["dst_tile_x"]), int(ov["dst_tile_y"])))
         if ov.get("existence", True):
             links.add(link)
@@ -248,7 +274,8 @@ def _check_tile_ports(rows: int, cols: int, topology: str, link_overrides: list[
     errors = []
     for cgra, links in sorted(per_cgra.items()):
         prefix = f"CGRA ({cgra[0]}, {cgra[1]}) " if len(per_cgra) > 1 else ""
-        errors += [prefix + e for e in tile_port_errors(rows, cols, links)]
+        r, c = dims[cgra]
+        errors += [prefix + e for e in tile_port_errors(r, c, links)]
     if errors:
         raise ValueError("Too many links on a tile:\n" + "\n".join(errors))
 
@@ -428,7 +455,7 @@ def portal_arch_to_vector_cgra_yaml(arch_wrapper: dict[str, Any]) -> dict[str, A
     if tile_overrides:
         data["tile_overrides"] = tile_overrides
     link_overrides = _extract_link_overrides(arch, single_cgra_only=False)
-    _check_tile_ports(rows, cols, intra_topo, link_overrides)
+    _check_tile_ports(rows, cols, intra_topo, link_overrides, _cgra_dims(arch, rows, cols))
     if link_overrides:
         data["link_overrides"] = link_overrides
     return data

@@ -377,3 +377,30 @@ def test_too_many_links_on_a_tile_is_rejected_at_export():
     for convert in (portal_arch_to_neura_yaml, portal_arch_to_vector_cgra_yaml):
         with pytest.raises(ValueError, match=r"Tile \(0, 0\) needs 9 ports"):
             convert(arch)
+
+
+def test_tile_ports_use_each_cgra_size():
+    # Corner (3,3) of a 4x4 king mesh uses W, S, SW and two reserved ports, so a
+    # skip link to (0,0) fits. Checked as a 5x5 tile it would need 9 ports.
+    def cgra(cx: int, size: int, prefix: str) -> dict:
+        return {
+            "x": cx, "y": 0, "perCgraRows": size, "perCgraColumns": size, "intraTopology": "King_Mesh",
+            "PEs": [{"id": f"{prefix}-{x}-{y}", "x": x, "y": y} for y in range(size) for x in range(size)],
+        }
+
+    link = {
+        "source": {"peId": "b-3-3", "direction": "skip"},
+        "destination": {"peId": "b-0-0", "direction": "skip"},
+        "bidirectional": True,
+    }
+    arch = {"architecture": {"CGRAs": [cgra(0, 5, "a"), cgra(1, 4, "b")], "PEConnections": [link]}}
+    vcgra = portal_arch_to_vector_cgra_yaml(arch)
+    assert vcgra["cgra_overrides"] == [{"cgra_x": 1, "cgra_y": 0, "rows": 4, "columns": 4}]
+
+
+def test_ring_base_links_count_only_boundary_tiles():
+    from common.tile_ports import base_links
+
+    links = base_links(3, 3, "ring")
+    assert not any(src == (1, 1) for src, _ in links)
+    assert ((0, 1), (1, 1)) in links

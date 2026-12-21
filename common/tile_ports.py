@@ -26,13 +26,19 @@ def port_name(dx: int, dy: int) -> str:
 
 
 def base_links(rows: int, cols: int, topology: str) -> set[tuple[tuple[int, int], tuple[int, int]]]:
-    """Directed links of the base mesh (or king mesh) of one CGRA."""
+    """Directed links of the base topology of one CGRA.
+
+    A mesh links cardinal neighbors, a king mesh adds diagonals, and a ring
+    links only from boundary tiles (as Neura builds it).
+    """
     steps = [(1, 0), (-1, 0), (0, 1), (0, -1)]
     if topology == "king_mesh":
         steps += [(1, 1), (-1, 1), (1, -1), (-1, -1)]
     links = set()
     for y in range(rows):
         for x in range(cols):
+            if topology == "ring" and not (x in (0, cols - 1) or y in (0, rows - 1)):
+                continue
             for dx, dy in steps:
                 if 0 <= x + dx < cols and 0 <= y + dy < rows:
                     links.add(((x, y), (x + dx, y + dy)))

@@ -158,8 +158,7 @@ def _extract_tile_fu_types(tile_fus: Any) -> list[str]:
 
 
 def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = False) -> list[dict[str, Any]]:
-    """Derives disabled link_overrides from Portal `PEConnections` plus explicit `link_overrides`."""
-    overrides: list[dict[str, Any]] = []
+    """Derives link_overrides (disabled links and same-CGRA diagonals) from Portal `PEConnections`, plus explicit `link_overrides`."""
     pe_lookup: dict[str, tuple[int, int, int, int]] = {}
     for cg in arch.get("CGRAs") or []:
         cx = int(cg.get("x", 0))
@@ -169,12 +168,23 @@ def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = Fa
             if pid:
                 pe_lookup[str(pid)] = (cx, cy, int(pe.get("x", 0)), int(pe.get("y", 0)))
 
+    def link_key(ov: dict[str, Any]) -> tuple[Any, ...]:
+        return tuple(
+            ov.get(k)
+            for k in (
+                "src_cgra_x", "src_cgra_y", "src_tile_x", "src_tile_y",
+                "dst_cgra_x", "dst_cgra_y", "dst_tile_x", "dst_tile_y",
+            )
+        )
+
+    derived: dict[tuple[Any, ...], dict[str, Any]] = {}
     for conn in arch.get("PEConnections") or []:
         if not isinstance(conn, dict):
             continue
         is_disabled = conn.get("disabled") is True or conn.get("enabled") is False
-        src_id = (conn.get("from") or {}).get("peId")
-        dst_id = (conn.get("to") or {}).get("peId")
+        # The UI and MCP write `source`/`destination`; older payloads used `from`/`to`.
+        src_id = (conn.get("source") or conn.get("from") or {}).get("peId")
+        dst_id = (conn.get("destination") or conn.get("to") or {}).get("peId")
         src = pe_lookup.get(str(src_id)) if src_id else None
         dst = pe_lookup.get(str(dst_id)) if dst_id else None
         if not src or not dst:
@@ -189,23 +199,28 @@ def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = Fa
         )
         if not is_disabled and not is_same_cgra_diag:
             continue
-        overrides.append(
-            {
-                "src_cgra_x": src[0],
-                "src_cgra_y": src[1],
-                "dst_cgra_x": dst[0],
-                "dst_cgra_y": dst[1],
-                "src_tile_x": src[2],
-                "src_tile_y": src[3],
-                "dst_tile_x": dst[2],
-                "dst_tile_y": dst[3],
+        pairs = [(src, dst), (dst, src)] if conn.get("bidirectional") is True else [(src, dst)]
+        for a, b in pairs:
+            ov = {
+                "src_cgra_x": a[0],
+                "src_cgra_y": a[1],
+                "dst_cgra_x": b[0],
+                "dst_cgra_y": b[1],
+                "src_tile_x": a[2],
+                "src_tile_y": a[3],
+                "dst_tile_x": b[2],
+                "dst_tile_y": b[3],
                 "existence": not is_disabled,
             }
-        )
+            key = link_key(ov)
+            # A disabled record for the same directed link wins over an enabled one.
+            if key not in derived or is_disabled:
+                derived[key] = ov
 
-    for ov in arch.get("link_overrides") or []:
-        if isinstance(ov, dict):
-            overrides.append(dict(ov))
+    # Explicit link_overrides take precedence over links derived from PEConnections.
+    explicit = [dict(ov) for ov in arch.get("link_overrides") or [] if isinstance(ov, dict)]
+    explicit_keys = {link_key(ov) for ov in explicit}
+    overrides = [ov for key, ov in derived.items() if key not in explicit_keys] + explicit
     return overrides
 
 
@@ -261,6 +276,12 @@ def portal_arch_to_neura_yaml(arch_wrapper: dict[str, Any]) -> dict[str, Any]:
             )
             if tx > 0 and ty > 0:
                 fus = [f for f in fus if f not in _sram_only_fus]
+            if not fus:
+                # Neura reads an empty fu_types override as "keep the defaults".
+                raise ValueError(
+                    f"Tile ({tx},{ty}) has no functional units left: interior tiles have no "
+                    "SRAM port, so mem/mem_indexed are removed. Enable another FU or disable the tile."
+                )
             if set(fus) != set(fuTypeList):
                 tile_overrides.append(
                     {

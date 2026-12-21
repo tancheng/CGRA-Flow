@@ -65,7 +65,7 @@ Inputs are generated automatically (32 words per array by default). To set your 
 Click **Run Simulation** in the top-left panel of tab 3.
 
 - **Summary chips**: PASS/MISMATCH vs C Golden, array size, compiled II, total cycles, simulation time, return value, and guard-word status.
-- **Cycle-by-Cycle Execution Trace**: play, pause, step, or scrub through every simulated cycle. Each PE shows the opcode it fires in that cycle; arrows show values moving between PEs.
+- **Cycle-by-Cycle Execution Trace**: play, pause, step, or scrub through the simulated cycles. Each PE shows the opcode it fires in that cycle; arrows show values moving between PEs. The runner exports at most 6,000 trace events (`zeonica-runner --max-trace-events`); a longer run is cut off and its trace JSON has `"truncated": true`, so later cycles are missing from the viewer.
 - **Shared Memory vs C Golden**: expected and simulated values of each array (`out` marks arrays the kernel writes).
 
 > [!NOTE]
@@ -112,7 +112,6 @@ The UI submits jobs through `POST /api/db/query`. Scripts can use the same API:
     "type": "simulate",
     "status": "queued",
     "info": {
-      "mapping_job_id": "<optional, defaults to latest successful mapping>",
       "benchmark": "fir",
       "enable_trace": true,
       "inputs": null
@@ -126,7 +125,7 @@ The UI submits jobs through `POST /api/db/query`. Scripts can use the same API:
 | `simulate` | `mapping_job_id`, `benchmark`, `inputs`, `enable_trace` | `passed`, `cycles`, `sim_wall_seconds`, `comparison`, `traceUrl` |
 | `verify_kernel_rtl` | `mapping_job_id`, `benchmarks` (list) or `benchmark`, `inputs`, `max_cycles`, `backend` (`auto` / `verilator` / `sim`) | per-kernel `cases[]` with `status`, `backend`, `fallback_reason`, `cycles`, `comparison` |
 
-An explicitly requested `mapping_job_id` or `benchmark` that does not exist (or did not map successfully) is rejected instead of silently checking a different kernel.
+`mapping_job_id` is optional: leave it out to use the latest successful mapping. An explicitly requested `mapping_job_id` or `benchmark` that does not exist (or did not map successfully) is rejected instead of silently checking a different kernel.
 
 ---
 

@@ -12,6 +12,7 @@ separated by guard words) and the same argument-patched instruction YAML.
 
 from __future__ import annotations
 
+import atexit
 import json
 import math
 import os
@@ -756,6 +757,12 @@ uses_diag_links = any(
     for op in inst.get("operations", [])
     for o in (op.get("src_operands", []) + op.get("dst_operands", []))
 )
+if uses_diag_links:
+    # VectorCGRA's packet generator (validation/script_generator.py) maps only
+    # NORTH/SOUTH/WEST/EAST ports, so stop here with a clear message instead of
+    # failing inside makeVectorCGRAPkts().
+    sys.exit("RTL verification does not support diagonal (KingMesh) ports yet: "
+             "VectorCGRA's packet generator only maps NORTH/SOUTH/WEST/EAST.")
 cgra_topology = "KingMesh" if uses_diag_links else "Mesh"
 num_tile_inports = num_tile_outports = 8 if uses_diag_links else 4
 num_fu_inports, num_fu_outports = 4, 2
@@ -922,6 +929,21 @@ Path(out_path).write_text(json.dumps(res))
 """
 
 
+# RTL workers run in their own session so a timeout can kill the whole
+# Verilator/compiler tree. That also keeps the server's Ctrl-C from reaching
+# them, so kill any worker still running when this process exits.
+_RTL_WORKER_PGIDS: set[int] = set()
+
+
+@atexit.register
+def _kill_rtl_workers() -> None:
+    for pgid in list(_RTL_WORKER_PGIDS):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 def run_vectorcgra_rtl_simulation(
     patched_yaml: Path,
     spec: KernelRunSpec,
@@ -965,6 +987,7 @@ def run_vectorcgra_rtl_simulation(
         text=True,
         start_new_session=True,
     )
+    _RTL_WORKER_PGIDS.add(proc.pid)
     try:
         stdout, stderr = proc.communicate(timeout=timeout_seconds)
     except subprocess.TimeoutExpired as exc:
@@ -976,6 +999,8 @@ def run_vectorcgra_rtl_simulation(
         raise RuntimeError(
             f"VectorCGRA RTL simulation timed out after {timeout_seconds}s"
         ) from exc
+    finally:
+        _RTL_WORKER_PGIDS.discard(proc.pid)
 
     if proc.returncode != 0:
         err = (stderr or stdout or "").strip()

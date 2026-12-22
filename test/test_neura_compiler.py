@@ -21,6 +21,7 @@ from common.neura_compiler import (
     parse_kernels_from_llvm_ir,
     parse_mapping_info_from_mlir,
     parse_neura_dfg_mlir,
+    summarize_tool_errors,
     write_dfg_dot,
 )
 
@@ -28,6 +29,28 @@ from common.neura_compiler import (
 # ---------------------------------------------------------------------------
 # Unit tests (no external binaries required)
 # ---------------------------------------------------------------------------
+
+
+def test_summarize_tool_errors_keeps_only_mlir_diagnostics():
+    stderr = "\n".join(
+        [
+            "[ctrl2data] Processing neura.return operation...",
+            '  %0 = "neura.constant"() <{value = 0 : i32}> : () -> !neura.data<i32, i1>',
+            "/jobs/x/spmv/kernel.mlir:9:3: error: minimum II 35 (rec_mii = 5, res_mii = 35) exceeds the "
+            "32 control memory items (ctrl_mem_items) of the architecture",
+            "[MapToAcceleratorPass] Failed to map function.",
+        ]
+    )
+    assert summarize_tool_errors(stderr) == (
+        "minimum II 35 (rec_mii = 5, res_mii = 35) exceeds the 32 control memory items "
+        "(ctrl_mem_items) of the architecture"
+    )
+
+
+def test_summarize_tool_errors_deduplicates_and_falls_back_to_tail():
+    repeated = "k.mlir:1:1: error: operation neura.div is not supported by any tile\n" * 2
+    assert summarize_tool_errors(repeated) == "operation neura.div is not supported by any tile"
+    assert summarize_tool_errors("x" * 2000 + "crashed", tail_chars=7) == "crashed"
 
 
 def test_parse_kernels_from_llvm_ir_filters_main_and_intrinsics():

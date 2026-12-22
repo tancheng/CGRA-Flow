@@ -26,13 +26,15 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from common.constants import fuTypeList
-from web_ui.portal_backend import (
-    BENCHMARK_SOURCES,
+from common.portal_arch import (
     UI_FU_TO_NEURA,
-    PortalBackend,
-    _get_project_arch,
     portal_arch_to_neura_yaml,
     portal_arch_to_vector_cgra_yaml,
+)
+from web_ui.portal_backend import (
+    BENCHMARK_SOURCES,
+    PortalBackend,
+    _get_project_arch,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent

@@ -379,6 +379,29 @@ def test_too_many_links_on_a_tile_is_rejected_at_export():
             convert(arch)
 
 
+def test_port_limit_comes_from_the_architecture():
+    # Both yamls carry the limit, 8 by default.
+    arch = _grid_arch(4, 4, "Mesh", [_conn((0, 0), (2, 0)), _conn((0, 0), (0, 2))])
+    assert portal_arch_to_neura_yaml(arch)["per_cgra_defaults"]["max_ports_per_tile"] == 8
+    assert portal_arch_to_vector_cgra_yaml(arch)["cgra_defaults"]["max_ports_per_tile"] == 8
+
+    # maxPortsPerTile: 6 lets the mesh corner take two skip links, not three.
+    arch["architecture"]["maxPortsPerTile"] = 6
+    assert portal_arch_to_neura_yaml(arch)["per_cgra_defaults"]["max_ports_per_tile"] == 6
+    assert portal_arch_to_vector_cgra_yaml(arch)["cgra_defaults"]["max_ports_per_tile"] == 6
+    arch["architecture"]["PEConnections"].append(_conn((0, 0), (2, 2)))
+    for convert in (portal_arch_to_neura_yaml, portal_arch_to_vector_cgra_yaml):
+        with pytest.raises(ValueError, match=r"Tile \(0, 0\) needs 7 ports, but a tile has 6"):
+            convert(arch)
+
+    # VectorCGRA tiles have at most 8 ports.
+    for bad in (0, 9, "8", True):
+        arch = _grid_arch(3, 3, "Mesh", [])
+        arch["architecture"]["maxPortsPerTile"] = bad
+        with pytest.raises(ValueError, match=r"maxPortsPerTile is .* 1 to 8 ports"):
+            portal_arch_to_neura_yaml(arch)
+
+
 def test_tile_ports_use_each_cgra_size():
     # Corner (3,3) of a 4x4 king mesh uses W, S, SW and two reserved ports, so a
     # skip link to (0,0) fits. Checked as a 5x5 tile it would need 9 ports.

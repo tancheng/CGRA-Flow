@@ -839,6 +839,8 @@ if uses_skip_links:
             "rows": height, "columns": width,
             "configMemSize": max(32, next_pow2(ii + 1)),
             "base_topology": "mesh" if base_topology == "mesh" else "king_mesh",
+            # Same per-tile port limit Neura mapped with.
+            "max_ports_per_tile": int(neura_per_cgra.get("max_ports_per_tile", 8)),
         },
         "tile_defaults": {"num_registers": 32, "fu_types": tile_fu_types},
         "link_overrides": [

@@ -29,7 +29,7 @@ from typing import Any, Optional
 import yaml
 
 from common.arch_yaml import FlowList, dump_yaml
-from common.tile_ports import base_links, tile_port_errors
+from common.tile_ports import MAX_TILE_PORTS, base_links, tile_port_errors
 from common.constants import fuTypeList
 from common.kernel_runner import (
     compare_against_golden,
@@ -135,6 +135,21 @@ def _arch_data_bitwidth(arch_wrapper: dict[str, Any]) -> int:
     """Datapath width the UI architecture selects (16 when unset)."""
     arch = arch_wrapper.get("architecture", arch_wrapper) if isinstance(arch_wrapper, dict) else {}
     return int(arch.get("dataBitwidth", 16))
+
+
+def _arch_max_ports(arch_wrapper: dict[str, Any]) -> int:
+    """Per-tile port limit of the UI architecture (`maxPortsPerTile`, 8 when unset).
+
+    It is exported as `max_ports_per_tile` so Neura and VectorCGRA check the
+    same number. VectorCGRA tiles have at most MAX_TILE_PORTS ports.
+    """
+    arch = arch_wrapper.get("architecture", arch_wrapper) if isinstance(arch_wrapper, dict) else {}
+    value = arch.get("maxPortsPerTile", MAX_TILE_PORTS)
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_TILE_PORTS:
+        raise ValueError(
+            f"maxPortsPerTile is {value!r}, but a tile supports 1 to {MAX_TILE_PORTS} ports"
+        )
+    return value
 
 
 def _get_project_arch(proj: dict[str, Any]) -> dict[str, Any]:
@@ -248,8 +263,9 @@ def _check_tile_ports(
     topology: str,
     link_overrides: list[dict[str, Any]],
     cgra_dims: dict[tuple[int, int], tuple[int, int]] | None = None,
+    max_ports: int = MAX_TILE_PORTS,
 ) -> None:
-    """Raises ValueError when a tile of any CGRA needs more than 8 ports.
+    """Raises ValueError when a tile of any CGRA needs more than `max_ports` ports.
 
     Each CGRA is checked with its own size (`cgra_dims`, default rows x cols).
     Only links inside one CGRA count; links between CGRAs use the reserved
@@ -281,7 +297,7 @@ def _check_tile_ports(
     for cgra, links in sorted(per_cgra.items()):
         prefix = f"CGRA ({cgra[0]}, {cgra[1]}) " if len(per_cgra) > 1 else ""
         r, c = dims[cgra]
-        errors += [prefix + e for e in tile_port_errors(r, c, links)]
+        errors += [prefix + e for e in tile_port_errors(r, c, links, max_ports)]
     if errors:
         raise ValueError("Too many links on a tile:\n" + "\n".join(errors))
 
@@ -295,6 +311,7 @@ def portal_arch_to_neura_yaml(arch_wrapper: dict[str, Any]) -> dict[str, Any]:
     rows = int(first_cgra.get("perCgraRows", 4))
     cols = int(first_cgra.get("perCgraColumns", 4))
     ctrl_mem = max(int(first_cgra.get("configMemoryEntries", 16)), 1)
+    max_ports = _arch_max_ports(arch)
     topo = str(first_cgra.get("intraTopology", arch.get("interTopology", "mesh"))).lower()
     if topo not in ("mesh", "ring", "king_mesh"):
         topo = "mesh"
@@ -306,6 +323,7 @@ def portal_arch_to_neura_yaml(arch_wrapper: dict[str, Any]) -> dict[str, Any]:
             "rows": rows,
             "columns": cols,
             "ctrl_mem_items": ctrl_mem,
+            "max_ports_per_tile": max_ports,
             "base_topology": topo,
         },
         "tile_defaults": {
@@ -374,7 +392,7 @@ def portal_arch_to_neura_yaml(arch_wrapper: dict[str, Any]) -> dict[str, Any]:
     if tile_overrides:
         data["tile_overrides"] = tile_overrides
     link_overrides = _extract_link_overrides(arch, single_cgra_only=True)
-    _check_tile_ports(rows, cols, topo, link_overrides)
+    _check_tile_ports(rows, cols, topo, link_overrides, max_ports=max_ports)
     if link_overrides:
         data["link_overrides"] = link_overrides
     return data
@@ -392,6 +410,7 @@ def portal_arch_to_vector_cgra_yaml(arch_wrapper: dict[str, Any]) -> dict[str, A
     cols = int(first_cgra.get("perCgraColumns", 4))
     cfg_mem = max(int(first_cgra.get("configMemoryEntries", 16)), 1)
     sram_banks = max(int(first_cgra.get("sramBanks", 4)), 1)
+    max_ports = _arch_max_ports(arch)
     topo = str(arch.get("interTopology", "mesh")).lower()
     if topo not in ("mesh", "ring", "king_mesh"):
         topo = "mesh"
@@ -417,6 +436,7 @@ def portal_arch_to_vector_cgra_yaml(arch_wrapper: dict[str, Any]) -> dict[str, A
             "per bank sram": sram_banks,
             # Intra-CGRA links: a mesh leaves out the diagonals.
             "base_topology": intra_topo,
+            "max_ports_per_tile": max_ports,
         },
         "tile_defaults": {
             "num_registers": 16,
@@ -461,7 +481,9 @@ def portal_arch_to_vector_cgra_yaml(arch_wrapper: dict[str, Any]) -> dict[str, A
     if tile_overrides:
         data["tile_overrides"] = tile_overrides
     link_overrides = _extract_link_overrides(arch, single_cgra_only=False)
-    _check_tile_ports(rows, cols, intra_topo, link_overrides, _cgra_dims(arch, rows, cols))
+    _check_tile_ports(
+        rows, cols, intra_topo, link_overrides, _cgra_dims(arch, rows, cols), max_ports
+    )
     if link_overrides:
         data["link_overrides"] = link_overrides
     return data

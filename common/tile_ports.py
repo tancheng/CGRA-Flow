@@ -1,6 +1,11 @@
 """Per-tile port limit shared by the Web UI backend.
 
-A tile has 8 data ports. It uses one port per neighbor offset it links to (in
+The limit is a property of the target hardware. It comes from the architecture
+(`maxPortsPerTile` in the UI JSON, exported as `max_ports_per_tile` in both
+the Neura and the VectorCGRA yaml) and defaults to 8, the most VectorCGRA
+tiles have.
+
+A tile has that many data ports. It uses one port per neighbor offset it links to (in
 either direction), and the cardinal ports facing the CGRA edge are reserved for
 the data memory and inter-CGRA connections. Links between non-adjacent tiles
 ("skip links") can only take the remaining ports. Neura (`Architecture::
@@ -20,6 +25,7 @@ from __future__ import annotations
 
 from typing import Iterable
 
+# Default limit, and the most VectorCGRA tiles support.
 MAX_TILE_PORTS = 8
 
 _COMPASS = {
@@ -55,8 +61,9 @@ def tile_port_errors(
     rows: int,
     cols: int,
     links: Iterable[tuple[tuple[int, int], tuple[int, int]]],
+    max_ports: int = MAX_TILE_PORTS,
 ) -> list[str]:
-    """Returns one message per tile that needs more than MAX_TILE_PORTS ports."""
+    """Returns one message per tile that needs more than `max_ports` ports."""
     offsets: dict[tuple[int, int], set[tuple[int, int]]] = {
         (x, y): set() for y in range(rows) for x in range(cols)
     }
@@ -76,10 +83,10 @@ def tile_port_errors(
             used.add((0, -1))
         if y == rows - 1:
             used.add((0, 1))
-        if len(used) > MAX_TILE_PORTS:
+        if len(used) > max_ports:
             names = " ".join(port_name(dx, dy) for dx, dy in sorted(used))
             errors.append(
-                f"Tile ({x}, {y}) needs {len(used)} ports, but a tile has {MAX_TILE_PORTS} "
+                f"Tile ({x}, {y}) needs {len(used)} ports, but a tile has {max_ports} "
                 f"(edge-facing cardinal ports are reserved): {names}"
             )
     return errors

@@ -57,9 +57,9 @@ class NeuraCompilerError(RuntimeError):
 
 
 
-# A diagnostic line is `<loc>: error: <message>` or a bare `error: <message>`;
+# A diagnostic line is `<file>:<line>[:<col>]: error: <message>` or a bare `error: <message>`;
 # anchoring at the line start skips `error: ` inside printed IR attributes.
-_MLIR_ERROR_RE = re.compile(r"^(?:\S+: )?error: (.+)$", re.MULTILINE)
+_MLIR_ERROR_RE = re.compile(r"^(?:.+?:\d+(?::\d+)?: )?error: (.+)$", re.MULTILINE)
 
 
 def summarize_tool_errors(stderr: str, stdout: str = "", tail_chars: int = 1500) -> str:

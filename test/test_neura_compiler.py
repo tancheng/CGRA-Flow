@@ -52,6 +52,8 @@ def test_summarize_tool_errors_deduplicates_and_falls_back_to_tail():
     assert summarize_tool_errors(repeated) == "operation neura.div is not supported by any tile"
     assert summarize_tool_errors("x" * 2000 + "crashed", tail_chars=7) == "crashed"
     assert summarize_tool_errors("tool crashed", "pass output") == "tool crashed"
+    assert summarize_tool_errors("/jobs/x/my kernel.mlir:9:3: error: no mapping found") == "no mapping found"
+    assert summarize_tool_errors("<unknown>:0: error: bad input") == "bad input"
 
 
 def test_summarize_tool_errors_ignores_error_text_inside_printed_ir():

@@ -43,9 +43,12 @@ def _arch(data_bitwidth: int = 16, multi_rows: int = 1, multi_cols: int = 1, con
     }
 
 
-def test_rejects_unsupported_data_bitwidth(tmp_path: Path):
+def test_rejects_unsupported_data_bitwidth_and_keeps_previous_rtl(tmp_path: Path):
+    previous = tmp_path / "design.v"
+    previous.write_text("module CgraTemplateRTL; endmodule\n", encoding="utf-8")
     with pytest.raises(SverilogGenerationError, match="Unsupported dataBitwidth = 64"):
         generate_sverilog(_arch(data_bitwidth=64), tmp_path)
+    assert previous.is_file()
 
 
 def test_rejects_more_multi_cgra_rows_than_columns(tmp_path: Path):

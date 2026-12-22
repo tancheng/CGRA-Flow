@@ -210,12 +210,13 @@ def generate_sverilog(
     # The translator runs inside `out_dir`, so relative paths must be resolved here.
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    # Drops RTL an earlier run left here so the result lists only this design's files.
+    arch_dict = portal_arch_to_vector_cgra_yaml(arch_wrapper)
+    validate_vector_cgra_arch(arch_dict)
+    # Once the design is valid, drops RTL an earlier run left here, so the
+    # result lists only this design's files.
     for pattern in ("design.v", "CgraTemplateRTL__*.v", "MeshMultiCgraTemplateRTL__*.v"):
         for stale in out_dir.glob(pattern):
             stale.unlink()
-    arch_dict = portal_arch_to_vector_cgra_yaml(arch_wrapper)
-    validate_vector_cgra_arch(arch_dict)
     arch_path = out_dir / "arch.yaml"
     dump_yaml(arch_dict, arch_path)
 

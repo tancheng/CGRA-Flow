@@ -43,6 +43,13 @@ def to_int32(v: int) -> int:
     return v - (1 << 32) if (v & 0x80000000) else v
 
 
+def wrap_signed(v: int, nbits: int) -> int:
+    """Wraps v to an nbits-wide two's-complement value, as the datapath stores it."""
+    mask = (1 << nbits) - 1
+    v = int(v) & mask
+    return v - (1 << nbits) if (v >> (nbits - 1)) & 1 else v
+
+
 @dataclass
 class ArgSpec:
     index: int
@@ -404,17 +411,27 @@ def compare_against_golden(
     spec: KernelRunSpec,
     golden: dict[str, Any],
     actual: dict[str, Any],
+    data_bitwidth: int = 32,
 ) -> dict[str, Any]:
-    """Compares simulator/RTL memory image and return value against C Golden."""
-    g_mem = golden["memory"]
+    """Compares simulator/RTL memory image and return value against C Golden.
+
+    ``data_bitwidth`` is the width of the datapath that produced ``actual``.
+    The golden values (computed with 32-bit ints) are wrapped to that width
+    first, which matches the hardware for add/sub/mul/logic. Kernels that
+    divide, shift right or compare values that do not fit can still differ.
+    """
+    def fit(v: Any) -> Any:
+        return wrap_signed(v, data_bitwidth) if isinstance(v, int) and data_bitwidth < 32 else v
+
+    g_mem = [fit(v) for v in golden["memory"]]
     a_mem = actual.get("memory") or []
     guard_set = set(spec.guard_addrs)
 
     stray_writes: list[dict[str, int]] = []
     for addr in spec.guard_addrs:
         got = a_mem[addr] if addr < len(a_mem) else None
-        if got != GUARD_WORD:
-            stray_writes.append({"addr": addr, "expected": GUARD_WORD, "actual": got})
+        if got != fit(GUARD_WORD):
+            stray_writes.append({"addr": addr, "expected": fit(GUARD_WORD), "actual": got})
 
     arrays_report: list[dict[str, Any]] = []
     total_mismatches = 0
@@ -427,7 +444,7 @@ def compare_against_golden(
             addr = arg.base + offset
             exp = g_mem[addr]
             got = a_mem[addr] if addr < len(a_mem) else None
-            if exp != spec.initial_memory[addr]:
+            if exp != fit(spec.initial_memory[addr]):
                 changed_from_init = True
             if got != exp:
                 total_mismatches += 1
@@ -446,7 +463,7 @@ def compare_against_golden(
 
     ret_report = None
     if spec.returns_value:
-        exp_ret = golden["return"]
+        exp_ret = fit(golden["return"])
         got_ret = actual.get("return")
         ret_ok = (got_ret == exp_ret) and (actual.get("returned", True) is not False)
         ret_report = {
@@ -582,6 +599,15 @@ req_backend = sys.argv[6] if len(sys.argv) > 6 else "auto"
 cache_root = Path(sys.argv[7]).resolve() if len(sys.argv) > 7 and sys.argv[7] else None
 # Neura architecture.yaml the kernel was mapped onto; needed for skip links.
 arch_path = Path(sys.argv[8]).resolve() if len(sys.argv) > 8 and sys.argv[8] else None
+# Datapath width of the generated hardware (8, 16 or 32).
+data_nbits = int(sys.argv[9]) if len(sys.argv) > 9 and sys.argv[9] else 32
+if data_nbits not in (8, 16, 32):
+    sys.exit(f"Unsupported data bitwidth {data_nbits}; use 8, 16 or 32.")
+data_mask = (1 << data_nbits) - 1
+
+def to_signed(v):
+    v = int(v) & data_mask
+    return v - (1 << data_nbits) if (v >> (data_nbits - 1)) & 1 else v
 
 import fcntl, os, shutil
 if not shutil.which("verilator") and Path("/WORK_REPO/verilator/bin/verilator").is_file():
@@ -833,7 +859,7 @@ num_tile_inports = num_tile_outports = 8 if (uses_diag_links or uses_skip_links)
 num_fu_inports, num_fu_outports = 4, 2
 num_tiles = width * height
 
-DataType = mk_data(32, 1)
+DataType = mk_data(data_nbits, 1)
 DataAddrType = mk_bits(clog2(data_mem_size_global))
 RegIdxType = mk_bits(clog2(num_registers_per_reg_bank))
 CtrlType = mk_ctrl(num_fu_inports, num_fu_outports, num_tile_inports,
@@ -865,7 +891,7 @@ cfg = {
 preload_pkts = [
     IntraCgraPktType(payload=CgraPayloadType(
         cmd=CMD_STORE_REQUEST,
-        data=DataType(v & 0xFFFFFFFF, 1),
+        data=DataType(v & data_mask, 1),
         data_addr=DataAddrType(addr)))
     for addr, v in enumerate(layout["initial_memory"])
 ]
@@ -909,7 +935,7 @@ def _run_harness(use_verilator):
                     topo_tag = "_links" + hashlib.sha1(vcgra_arch_text.encode()).hexdigest()[:12]
                 else:
                     topo_tag = "" if cgra_topology == "Mesh" else f"_{cgra_topology.lower()}"
-                vdir = cache_root / f"cgra_{width}x{height}{topo_tag}_d{data_words}_c{ctrl_mem_size}"
+                vdir = cache_root / f"cgra_{width}x{height}{topo_tag}_w{data_nbits}_d{data_words}_c{ctrl_mem_size}"
                 vdir.mkdir(parents=True, exist_ok=True)
                 lock_fh = open(vdir / ".verilator.lock", "w")
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
@@ -946,9 +972,9 @@ def _run_harness(use_verilator):
         returned = False
         for rec in th.collector.records:
             if rec["cmd"] == CMD_LOAD_RESPONSE and rec["addr"] < len(mem):
-                mem[rec["addr"]] = to_int32(rec["data"])
+                mem[rec["addr"]] = to_signed(rec["data"])
             elif rec["cmd"] == CMD_COMPLETE:
-                ret_val = to_int32(rec["data"])
+                ret_val = to_signed(rec["data"])
                 returned = True
 
         done_flag = bool(th.done())
@@ -987,6 +1013,7 @@ else:
 res = {
     "simulator": "vectorcgra",
     "backend": used_backend,
+    "data_bitwidth": data_nbits,
     "fallback_reason": fallback_reason,
     "done": done_flag,
     "timed_out": not done_flag,
@@ -1026,8 +1053,13 @@ def run_vectorcgra_rtl_simulation(
     backend: str = "auto",
     cache_dir: Optional[Path] = None,
     arch_yaml: Optional[Path] = None,
+    data_bitwidth: int = 32,
 ) -> dict[str, Any]:
     """Runs patched_yaml on VectorCGRA CgraRTL in an isolated subprocess.
+
+    ``data_bitwidth`` is the datapath width of the hardware to simulate (8, 16
+    or 32); compare the result with ``compare_against_golden(...,
+    data_bitwidth=...)`` of the same width.
 
     ``arch_yaml`` is the Neura ``architecture.yaml`` the kernel was mapped onto.
     Kernels that use links between non-adjacent tiles need it: they run on
@@ -1056,6 +1088,7 @@ def run_vectorcgra_rtl_simulation(
         str(backend or "auto"),
         str(cache_dir.resolve()) if cache_dir is not None else "",
         str(Path(arch_yaml).resolve()) if arch_yaml is not None else "",
+        str(int(data_bitwidth)),
     ]
     proc = subprocess.Popen(
         cmd,

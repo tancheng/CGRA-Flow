@@ -131,6 +131,12 @@ def _safe_id(raw: Any, fallback: str = "default") -> str:
     return cleaned
 
 
+def _arch_data_bitwidth(arch_wrapper: dict[str, Any]) -> int:
+    """Datapath width the UI architecture selects (16 when unset)."""
+    arch = arch_wrapper.get("architecture", arch_wrapper) if isinstance(arch_wrapper, dict) else {}
+    return int(arch.get("dataBitwidth", 16))
+
+
 def _get_project_arch(proj: dict[str, Any]) -> dict[str, Any]:
     """Reads architecture JSON from `projects.data` (Portal canonical) with legacy fallback."""
     val = proj.get("data")
@@ -306,7 +312,7 @@ def portal_arch_to_neura_yaml(arch_wrapper: dict[str, Any]) -> dict[str, Any]:
             "num_registers": 32,
             "fu_types": FlowList(list(fuTypeList)),
         },
-        "link_defaults": {"latency": 1, "bandwidth": int(arch.get("dataBitwidth", 16))},
+        "link_defaults": {"latency": 1, "bandwidth": _arch_data_bitwidth(arch)},
     }
 
     # VectorCGRA CgraRTL connects DataMemControllerRTL only to left-column (tx == 0)
@@ -400,7 +406,7 @@ def portal_arch_to_vector_cgra_yaml(arch_wrapper: dict[str, Any]) -> dict[str, A
             "columns": mc_cols,
             "memory": {
                 "capacity": int(arch.get("totalSramKb", 256)),
-                "data bitwidth": int(arch.get("dataBitwidth", 16)),
+                "data bitwidth": _arch_data_bitwidth(arch),
                 "vector lanes": int(arch.get("vectorLanes", 1)),
             },
         },
@@ -1510,6 +1516,8 @@ if {num_cgras} >= 2:
         job_id = _safe_id(job["id"], "job")
         jinfo = job.get("info") or {}
         t0 = time.time()
+        # Simulate the datapath width the generated hardware uses.
+        data_bitwidth = _arch_data_bitwidth(_get_project_arch(proj))
 
         # Pin a single mapping job for the entire batch so concurrent mappings cannot split it.
         req_mapping_id = jinfo.get("mapping_job_id")
@@ -1609,8 +1617,10 @@ if {num_cgras} >= 2:
                     backend=str(jinfo.get("backend") or "auto"),
                     cache_dir=self.work_root / "verilator_cache",
                     arch_yaml=self.work_root / "jobs" / map_id / "architecture.yaml",
+                    data_bitwidth=data_bitwidth,
                 )
-                comparison = compare_against_golden(spec, golden, rtl_res)
+                comparison = compare_against_golden(
+                    spec, golden, rtl_res, data_bitwidth=data_bitwidth)
                 ok = bool(comparison["passed"])
                 if ok:
                     passed_count += 1

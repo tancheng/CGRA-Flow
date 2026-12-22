@@ -94,7 +94,7 @@ def test_neura_mapping_matches_c_golden_on_vectorcgra_rtl(arch_kind, kernel, com
         run_c_golden,
         run_vectorcgra_rtl_simulation,
     )
-    from web_ui.portal_backend import BENCHMARK_SOURCES, portal_arch_to_neura_yaml
+    from web_ui.portal_backend import BENCHMARK_SOURCES, _arch_data_bitwidth, portal_arch_to_neura_yaml
 
     arch_yaml = tmp_path / "architecture.yaml"
     dump_yaml(portal_arch_to_neura_yaml(_arch(arch_kind)), arch_yaml)
@@ -119,14 +119,17 @@ def test_neura_mapping_matches_c_golden_on_vectorcgra_rtl(arch_kind, kernel, com
     patched = tmp_path / "patched.yaml"
     patch_neura_yaml(spec, mapping.instructions_yaml_path, patched)
     golden = run_c_golden(src, spec, tmp_path / "golden")
+    # The datapath width the UI generates hardware with.
+    data_bitwidth = _arch_data_bitwidth(_arch(arch_kind))
     rtl = run_vectorcgra_rtl_simulation(
         patched, spec, tmp_path / "vcgra", ROOT, max_cycles=4000, timeout_seconds=3600,
         backend=os.environ.get("CGRA_FLOW_RTL_E2E_BACKEND", "auto"), cache_dir=rtl_cache, arch_yaml=arch_yaml,
+        data_bitwidth=data_bitwidth,
     )
-    result = compare_against_golden(spec, golden, rtl)
+    result = compare_against_golden(spec, golden, rtl, data_bitwidth=data_bitwidth)
     mismatches = [(a["name"], m) for a in result["arrays"] for m in a["mismatches"][:5]]
     print(f"[{arch_kind}/{kernel}] II={mapping.compiled_ii} skip ports={sorted(skip_ports)} "
-          f"backend={rtl.get('backend')} cycles={rtl.get('cycles')} passed={result['passed']}")
+          f"width={data_bitwidth} backend={rtl.get('backend')} cycles={rtl.get('cycles')} passed={result['passed']}")
     assert result["passed"], (
         f"{kernel} on {arch_kind}: RTL does not match the C golden "
         f"(cycles={rtl.get('cycles')}, mismatches={mismatches}, return={result['return']})"

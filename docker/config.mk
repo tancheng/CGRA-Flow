@@ -18,6 +18,10 @@ export SYNTH_HIERARCHICAL = 0
 # Skip Yosys' SAT-based resource sharing: on a 4x4 all-FU CGRA it found nothing to
 # share (identical 854,771 nangate45 cells) but took about an hour.
 export SYNTH_ARGS = -noshare
+# The per-tile config memory (configMemoryEntries x ~128-bit instructions) becomes
+# flip-flops. ORFS rejects memories above 4096 bits by default, so 32+ entries failed
+# synthesis with "exceeds SYNTH_MEMORY_MAX_BITS".
+export SYNTH_MEMORY_MAX_BITS = 131072
 export ENABLE_DPO = True
 
 # 10% utilization made the die ~10x larger than needed, which inflates

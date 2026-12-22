@@ -9,6 +9,7 @@ on:
       - "tools/rtl2layout.sh"
       - "tools/build_dataflow.sh"
       - "docker/Dockerfile.local-web-ui"
+      - "VectorCGRA"
       - "docker/config.mk"
       - "docker/constraint.sdc"
       - "test/test_web_ui.py"
@@ -40,6 +41,7 @@ jobs:
             --sbom=false \
             --label "org.opencontainers.image.source=https://github.com/tancheng/CGRA-Flow" \
             --label "org.opencontainers.image.description=CGRA-Flow local offline Web UI with full hardware/compiler toolchain" \
+            --build-arg VECTORCGRA_REF="$(git rev-parse HEAD:VectorCGRA)" \
             -f docker/Dockerfile.local-web-ui \
             -t ghcr.io/tancheng/cgra-flow:local-web-ui \
             .

@@ -12,11 +12,13 @@ separated by guard words) and the same argument-patched instruction YAML.
 
 from __future__ import annotations
 
+import atexit
 import json
 import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -669,7 +671,7 @@ class Harness(Component):
             cfg["data_mem_size_global"], cfg["data_mem_size_per_bank"],
             cfg["num_banks_per_cgra"], cfg["num_registers_per_reg_bank"],
             cfg["ctrl_mem_size"], 0, True,
-            FlexibleFuRTL, cfg["fu_list"], "Mesh",
+            FlexibleFuRTL, cfg["fu_list"], cfg["cgra_topology"],
             cfg["controller2addr_map"], cfg["idTo2d_map"],
             is_multi_cgra=False,
         )
@@ -746,7 +748,17 @@ data_mem_size_global = per_cgra * num_cgras
 ctrl_mem_size = max(32, next_pow2(ii + 1))
 # Neura allocates 4 register banks x 8 regs = 32 regs ($0..$7, $8..$15, ...).
 num_registers_per_reg_bank = 8
-num_tile_inports = num_tile_outports = 4
+_diag_ports = {"NORTHWEST", "NORTHEAST", "SOUTHEAST", "SOUTHWEST"}
+uses_diag_links = any(
+    str(o.get("operand", "")).upper() in _diag_ports
+    for core in arr.get("cores", [])
+    for entry in core.get("entries", [])
+    for inst in entry.get("instructions", [])
+    for op in inst.get("operations", [])
+    for o in (op.get("src_operands", []) + op.get("dst_operands", []))
+)
+cgra_topology = "KingMesh" if uses_diag_links else "Mesh"
+num_tile_inports = num_tile_outports = 8 if uses_diag_links else 4
 num_fu_inports, num_fu_outports = 4, 2
 num_tiles = width * height
 
@@ -761,6 +773,7 @@ IntraCgraPktType = mk_intra_cgra_pkt(num_cgra_columns, num_cgra_rows, num_tiles,
 
 cfg = {
     "fu_list": fu_list, "width": width, "height": height, "ii": ii,
+    "cgra_topology": cgra_topology,
     "num_cgra_columns": num_cgra_columns, "num_cgra_rows": num_cgra_rows,
     "ctrl_mem_size": ctrl_mem_size,
     "data_mem_size_global": data_mem_size_global,
@@ -799,6 +812,7 @@ factory = ScriptFactory(
     CMD_LAUNCH_input=CMD_LAUNCH, DataType=DataType, B1Type=b1, B2Type=b2,
     RegIdxType=RegIdxType, CtrlAddrType=CtrlAddrType,
     DataAddrType=DataAddrType, num_registers_per_reg_bank=num_registers_per_reg_bank,
+    num_tile_ports=num_tile_inports,
 )
 per_tile = factory.makeVectorCGRAPkts()
 kernel_pkts = []
@@ -817,7 +831,8 @@ def _run_harness(use_verilator):
         th = Harness(cfg, preload_pkts + kernel_pkts, query_pkts, drain_cycles=16)
         if use_verilator:
             if cache_root is not None:
-                vdir = cache_root / f"cgra_{width}x{height}_d{data_words}_c{ctrl_mem_size}"
+                topo_tag = "" if cgra_topology == "Mesh" else f"_{cgra_topology.lower()}"
+                vdir = cache_root / f"cgra_{width}x{height}{topo_tag}_d{data_words}_c{ctrl_mem_size}"
                 vdir.mkdir(parents=True, exist_ok=True)
                 lock_fh = open(vdir / ".verilator.lock", "w")
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
@@ -909,13 +924,28 @@ Path(out_path).write_text(json.dumps(res))
 """
 
 
+# RTL workers run in their own session so a timeout can kill the whole
+# Verilator/compiler tree. That also keeps the server's Ctrl-C from reaching
+# them, so kill any worker still running when this process exits.
+_RTL_WORKER_PGIDS: set[int] = set()
+
+
+@atexit.register
+def _kill_rtl_workers() -> None:
+    for pgid in list(_RTL_WORKER_PGIDS):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 def run_vectorcgra_rtl_simulation(
     patched_yaml: Path,
     spec: KernelRunSpec,
     work_dir: Path,
     repo_root: Path,
     max_cycles: int = 1200,
-    timeout_seconds: int = 600,
+    timeout_seconds: int = 1200,
     backend: str = "auto",
     cache_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
@@ -944,15 +974,31 @@ def run_vectorcgra_rtl_simulation(
         str(backend or "auto"),
         str(cache_dir.resolve()) if cache_dir is not None else "",
     ]
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         cmd,
         cwd=str(work_dir),
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=timeout_seconds,
+        start_new_session=True,
     )
+    _RTL_WORKER_PGIDS.add(proc.pid)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired as exc:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.communicate()
+        raise RuntimeError(
+            f"VectorCGRA RTL simulation timed out after {timeout_seconds}s"
+        ) from exc
+    finally:
+        _RTL_WORKER_PGIDS.discard(proc.pid)
+
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip()
+        err = (stderr or stdout or "").strip()
         raise RuntimeError(f"VectorCGRA RTL simulation failed: {err[-1200:]}")
 
     return json.loads(out_path.read_text(encoding="utf-8"))

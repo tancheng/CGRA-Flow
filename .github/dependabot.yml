@@ -1,0 +1,18 @@
+# Open a PR whenever an actively developed submodule gets new commits upstream,
+# so the full CI (build 3.9/3.12, dataflow, zeonica) runs against the new pointer
+# before it lands on master. One PR per submodule keeps a red run attributable.
+version: 2
+updates:
+  - package-ecosystem: "gitsubmodule"
+    directory: "/"
+    schedule:
+      interval: "daily"
+      time: "08:00"
+      timezone: "America/New_York"
+    allow:
+      - dependency-name: "VectorCGRA"
+      - dependency-name: "dataflow"
+      - dependency-name: "zeonica"
+    commit-message:
+      prefix: "chore(submodule)"
+    open-pull-requests-limit: 3

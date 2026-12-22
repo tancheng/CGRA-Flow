@@ -51,6 +51,12 @@ def test_summarize_tool_errors_deduplicates_and_falls_back_to_tail():
     repeated = "k.mlir:1:1: error: operation neura.div is not supported by any tile\n" * 2
     assert summarize_tool_errors(repeated) == "operation neura.div is not supported by any tile"
     assert summarize_tool_errors("x" * 2000 + "crashed", tail_chars=7) == "crashed"
+    assert summarize_tool_errors("tool crashed", "pass output") == "tool crashed"
+
+
+def test_summarize_tool_errors_ignores_error_text_inside_printed_ir():
+    stdout = '  neura.return {note = "error: misleading"} : () -> ()\n'
+    assert summarize_tool_errors("", stdout) == stdout.strip()
 
 
 def test_parse_kernels_from_llvm_ir_filters_main_and_intrinsics():

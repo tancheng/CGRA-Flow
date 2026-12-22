@@ -207,8 +207,13 @@ def generate_sverilog(
     package (the CGRA-Flow checkout by default). `single_cgra_only` skips the
     multi-CGRA top, which needs far more memory to elaborate.
     """
-    out_dir = Path(out_dir)
+    # The translator runs inside `out_dir`, so relative paths must be resolved here.
+    out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Drops RTL an earlier run left here so the result lists only this design's files.
+    for pattern in ("design.v", "CgraTemplateRTL__*.v", "MeshMultiCgraTemplateRTL__*.v"):
+        for stale in out_dir.glob(pattern):
+            stale.unlink()
     arch_dict = portal_arch_to_vector_cgra_yaml(arch_wrapper)
     validate_vector_cgra_arch(arch_dict)
     arch_path = out_dir / "arch.yaml"
@@ -218,7 +223,7 @@ def generate_sverilog(
     data_nbits = int(mc_def["memory"]["data bitwidth"])
     num_cgras = int(mc_def.get("rows", 1)) * int(mc_def.get("columns", 1))
     script = _translation_script(
-        arch_path, Path(vectorcgra_parent or REPO_ROOT), data_nbits, num_cgras, single_cgra_only
+        arch_path, Path(vectorcgra_parent or REPO_ROOT).resolve(), data_nbits, num_cgras, single_cgra_only
     )
     try:
         proc = subprocess.run(

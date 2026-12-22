@@ -86,3 +86,22 @@ def test_generates_the_users_single_cgra(tmp_path: Path):
     assert "module CgraTemplateRTL" in text
     assert "FpAddRTL" not in text
     assert [p.name for p in result.verilog_files][0].startswith("CgraTemplateRTL__")
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("pymtl3") is None or not (REPO_ROOT / "VectorCGRA" / "cgra").is_dir(),
+    reason="needs pymtl3 and the VectorCGRA submodule",
+)
+def test_cli_accepts_a_relative_output_dir_and_drops_stale_rtl(tmp_path: Path, monkeypatch, capsys):
+    arch_json = tmp_path / "project.json"
+    arch_json.write_text(json.dumps(_arch()), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    out = Path("rtl")
+    out.mkdir()
+    stale = out / "MeshMultiCgraTemplateRTL__stale.v"
+    stale.write_text("module stale; endmodule\n", encoding="utf-8")
+    assert main(["--arch-json", str(arch_json), "--out", "rtl", "--vectorcgra-parent", str(REPO_ROOT)]) == 0
+    summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert not stale.exists()
+    assert all(Path(f).name.startswith("CgraTemplateRTL__") for f in summary["verilog_files"])
+    assert (tmp_path / "rtl" / "design.v").is_file()

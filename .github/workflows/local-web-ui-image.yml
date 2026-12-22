@@ -9,6 +9,7 @@ on:
       - "dataflow"
       - "tools/rtl2layout.sh"
       - "tools/build_dataflow.sh"
+      - "tools/cmake/**"
       - "docker/Dockerfile.local-web-ui"
       - "VectorCGRA"
       - "docker/config.mk"

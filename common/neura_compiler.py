@@ -57,7 +57,9 @@ class NeuraCompilerError(RuntimeError):
 
 
 
-_MLIR_ERROR_RE = re.compile(r"\berror: (.+)$", re.MULTILINE)
+# A diagnostic line is `<loc>: error: <message>` or a bare `error: <message>`;
+# anchoring at the line start skips `error: ` inside printed IR attributes.
+_MLIR_ERROR_RE = re.compile(r"^(?:\S+: )?error: (.+)$", re.MULTILINE)
 
 
 def summarize_tool_errors(stderr: str, stdout: str = "", tail_chars: int = 1500) -> str:
@@ -77,7 +79,8 @@ def summarize_tool_errors(stderr: str, stdout: str = "", tail_chars: int = 1500)
             messages.append(message)
     if messages:
         return "\n".join(messages)
-    return text.strip()[-tail_chars:]
+    # Without a diagnostic, stderr (where tools report failures) beats stdout.
+    return (stderr.strip() or stdout.strip())[-tail_chars:]
 
 @dataclass(frozen=True)
 class NeuraToolchain:

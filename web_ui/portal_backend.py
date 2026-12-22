@@ -306,7 +306,7 @@ def portal_arch_to_neura_yaml(arch_wrapper: dict[str, Any]) -> dict[str, Any]:
             "num_registers": 32,
             "fu_types": FlowList(list(fuTypeList)),
         },
-        "link_defaults": {"latency": 1, "bandwidth": int(arch.get("dataBitwidth", 32))},
+        "link_defaults": {"latency": 1, "bandwidth": int(arch.get("dataBitwidth", 16))},
     }
 
     # VectorCGRA CgraRTL connects DataMemControllerRTL only to left-column (tx == 0)
@@ -400,7 +400,7 @@ def portal_arch_to_vector_cgra_yaml(arch_wrapper: dict[str, Any]) -> dict[str, A
             "columns": mc_cols,
             "memory": {
                 "capacity": int(arch.get("totalSramKb", 256)),
-                "data bitwidth": int(arch.get("dataBitwidth", 32)),
+                "data bitwidth": int(arch.get("dataBitwidth", 16)),
                 "vector lanes": int(arch.get("vectorLanes", 1)),
             },
         },

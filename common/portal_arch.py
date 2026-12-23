@@ -91,6 +91,7 @@ def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = Fa
     and skip links between non-adjacent tiles.
     """
     pe_lookup: dict[str, tuple[int, int, int, int]] = {}
+    disabled_pes: set[str] = set()
     for cg in arch.get("CGRAs") or []:
         cx = int(cg.get("x", 0))
         cy = int(cg.get("y", 0))
@@ -98,6 +99,8 @@ def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = Fa
             pid = pe.get("id")
             if pid:
                 pe_lookup[str(pid)] = (cx, cy, int(pe.get("x", 0)), int(pe.get("y", 0)))
+                if pe.get("disabled"):
+                    disabled_pes.add(str(pid))
 
     def link_key(ov: dict[str, Any]) -> tuple[Any, ...]:
         return tuple(
@@ -127,6 +130,12 @@ def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = Fa
         is_cardinal_neighbor = abs(dx) + abs(dy) == 1
         if not is_disabled and not (same_cgra and not is_cardinal_neighbor):
             continue
+        # VectorCGRA keeps a disabled tile's base links but cannot add a link to
+        # it, and Neura drops links to disabled tiles. So a diagonal or skip link
+        # that touches a disabled tile is left out: it is never built and takes
+        # no port.
+        if not is_disabled and (str(src_id) in disabled_pes or str(dst_id) in disabled_pes):
+            continue
         pairs = [(src, dst), (dst, src)] if conn.get("bidirectional") is True else [(src, dst)]
         for a, b in pairs:
             ov = {
@@ -152,9 +161,15 @@ def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = Fa
     return overrides
 
 
-def _cgra_dims(arch: dict[str, Any], rows: int, cols: int) -> dict[tuple[int, int], tuple[int, int]]:
-    """Rows and columns of each CGRA, falling back to the defaults."""
-    dims = {}
+def _cgra_dims(
+    arch: dict[str, Any], rows: int, cols: int, mc_rows: int = 1, mc_cols: int = 1
+) -> dict[tuple[int, int], tuple[int, int]]:
+    """Rows and columns of every CGRA in the mc_rows x mc_cols grid.
+
+    CGRAs the UI does not list are built from the defaults, so they are
+    checked with the default size too.
+    """
+    dims = {(cx, cy): (rows, cols) for cy in range(mc_rows) for cx in range(mc_cols)}
     for cg in arch.get("CGRAs") or []:
         cx, cy = int(cg.get("x", 0)), int(cg.get("y", 0))
         dims[(cx, cy)] = (int(cg.get("perCgraRows", rows)), int(cg.get("perCgraColumns", cols)))
@@ -386,7 +401,7 @@ def portal_arch_to_vector_cgra_yaml(arch_wrapper: dict[str, Any]) -> dict[str, A
         data["tile_overrides"] = tile_overrides
     link_overrides = _extract_link_overrides(arch, single_cgra_only=False)
     _check_tile_ports(
-        rows, cols, intra_topo, link_overrides, _cgra_dims(arch, rows, cols), max_ports
+        rows, cols, intra_topo, link_overrides, _cgra_dims(arch, rows, cols, mc_rows, mc_cols), max_ports
     )
     if link_overrides:
         data["link_overrides"] = link_overrides

@@ -398,6 +398,34 @@ def test_port_limit_comes_from_the_architecture():
             portal_arch_to_neura_yaml(arch)
 
 
+def test_skip_link_to_a_disabled_tile_is_left_out():
+    # Draw (0,0) -> (2,0), then disable (2,0). VectorCGRA cannot add a link to
+    # a disabled tile and Neura drops it, so neither yaml carries it.
+    arch = _grid_arch(3, 3, "Mesh", [_conn((0, 0), (2, 0))])
+    for pe in arch["architecture"]["CGRAs"][0]["PEs"]:
+        if (pe["x"], pe["y"]) == (2, 0):
+            pe["disabled"] = True
+    for convert in (portal_arch_to_neura_yaml, portal_arch_to_vector_cgra_yaml):
+        assert [ov for ov in convert(arch).get("link_overrides", []) if ov["existence"]] == []
+
+
+def test_port_limit_checks_cgras_the_ui_does_not_list():
+    # 3x3 king mesh, limit 6: the listed CGRA turns off two diagonals of the
+    # center, so it fits. The second CGRA of the 1x2 grid is built from the
+    # defaults, keeps all eight links on its center, and must be rejected.
+    def off(a, b):
+        return dict(_conn(a, b), disabled=True)
+
+    arch = _grid_arch(3, 3, "King_Mesh", [off((1, 1), (0, 0)), off((1, 1), (2, 2))])
+    arch["architecture"].update(maxPortsPerTile=6, multiCgraRows=1, multiCgraColumns=2)
+    portal_arch_to_neura_yaml(arch)
+    with pytest.raises(ValueError, match=r"CGRA \(1, 0\) Tile \(1, 1\) needs 8 ports, but a tile has 6"):
+        portal_arch_to_vector_cgra_yaml(arch)
+
+    arch["architecture"]["multiCgraColumns"] = 1
+    portal_arch_to_vector_cgra_yaml(arch)
+
+
 def test_tile_ports_use_each_cgra_size():
     # Corner (3,3) of a 4x4 king mesh uses W, S, SW and two reserved ports, so a
     # skip link to (0,0) fits. Checked as a 5x5 tile it would need 9 ports.

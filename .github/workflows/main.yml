@@ -108,7 +108,10 @@ jobs:
     - name: Install dependencies for dataflow
       run: |
         sudo apt-get update
-        sudo apt-get install -y ninja-build graphviz
+        sudo apt-get install -y ninja-build graphviz llvm-14-tools
+        # Neura's lit tests use split-file, which the prebuilt LLVM lacks; it
+        # does not depend on the LLVM version.
+        sudo ln -sf /usr/lib/llvm-14/bin/split-file /usr/local/bin/split-file
 
     - name: Build dataflow
       working-directory: ${{github.workspace}}

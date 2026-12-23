@@ -34,7 +34,7 @@ DEFAULT_ARRAY_LEN = 32
 DEFAULT_SCALAR_VAL = 3
 MAX_REPORTED_DIFFS = 32
 
-_ARG_RE = re.compile(r"^%?(arg\d+)$")
+_ARG_RE = re.compile(r"^%?((?:ptr|val|arg)\d+)$")
 _BAD_OPERANDS = ("UNRESOLVED", "UNSUPPORTED_CONSTANT")
 
 
@@ -67,9 +67,16 @@ class KernelRunSpec:
     guard_addrs: list[int]
 
     def arg_operand_values(self) -> dict[str, int]:
+        """Maps the argument names in the Neura YAML to concrete values.
+
+        `ptrN` is the base address of an array and `valN` is a scalar. Before
+        coredac/neura#394, Neura wrote both as `argN`.
+        """
         out: dict[str, int] = {}
         for a in self.args:
-            out[f"arg{a.index}"] = a.base if a.kind == "array" else a.value
+            name, value = ("ptr", a.base) if a.kind == "array" else ("val", a.value)
+            out[f"{name}{a.index}"] = value
+            out[f"arg{a.index}"] = value
         return out
 
     def to_memory_layout_dict(self) -> dict[str, Any]:
@@ -285,7 +292,7 @@ def infer_kernel_spec(
 
 
 def patch_neura_yaml(spec: KernelRunSpec, neura_yaml: Path, out_yaml: Path) -> dict[str, Any]:
-    """Replaces symbolic argN operands with concrete #base / #value immediates."""
+    """Replaces symbolic ptrN / valN operands with concrete #base / #value immediates."""
     root = yaml.safe_load(neura_yaml.read_text(encoding="utf-8"))
     if not root or "array_config" not in root:
         raise ValueError(f"{neura_yaml} has no array_config")

@@ -18,7 +18,7 @@ CGRA-Flow is an integrated framework for CGRA compilation, exploration, synthesi
 User Interface Snapshot/Demo
 --------------------------------------------------------------------------
 
-https://github.com/user-attachments/assets/5789c06c-e7e9-40c2-99aa-4bdb6843f63b
+https://github.com/user-attachments/assets/2fd19cbf-a820-42cf-97e7-f1f2f20e5b26
 
 An online demo of the web UI is available at https://cgra-flow.vercel.app (click "Try as Guest", no sign-up needed). It supports visual architecture design, built-in and custom C/C++/MLIR kernel compilation & mapping, DFG/instruction visualization, **Zeonica cycle-accurate dataflow simulation with a per-cycle trace viewer**, PyMTL3 RTL component tests, SystemVerilog generation, and **Bring-Your-Own GitHub Actions** synthesis/layout dispatch ([setup template](templates/github-actions-runner/README.md)). The web UI source is at [tancheng/cgra-flow-ui](https://github.com/tancheng/cgra-flow-ui). To run the full offline RTL-to-GDSII flow locally, use the Docker image below.
 

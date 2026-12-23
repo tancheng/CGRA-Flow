@@ -26,9 +26,21 @@ COPY --from=ui-builder /ui/dist /WORK_REPO/CGRA-Flow/web_ui/static
 COPY test/test_web_ui.py /WORK_REPO/CGRA-Flow/test/test_web_ui.py
 COPY tools/rtl2layout.sh /WORK_REPO/CGRA-Flow/tools/rtl2layout.sh
 COPY tools/build_dataflow.sh /WORK_REPO/CGRA-Flow/tools/build_dataflow.sh
+COPY tools/cmake /WORK_REPO/CGRA-Flow/tools/cmake
 COPY tools/zeonica_runner /WORK_REPO/CGRA-Flow/tools/zeonica_runner
 COPY docker/config.mk /WORK_REPO/CGRA-Flow/docker/config.mk
 COPY docker/constraint.sdc /WORK_REPO/CGRA-Flow/docker/constraint.sdc
+# Builds Neura from this commit's `dataflow` submodule, so the mapper in the
+# image follows the pin (bumped by Dependabot) instead of the base image's copy.
+RUN rm -rf /WORK_REPO/CGRA-Flow/dataflow
+COPY dataflow /WORK_REPO/CGRA-Flow/dataflow
+# A host build directory carries a CMake cache with host paths; build fresh.
+RUN rm -rf /WORK_REPO/CGRA-Flow/dataflow/build
+RUN test -f /WORK_REPO/CGRA-Flow/dataflow/CMakeLists.txt \
+        || { echo "dataflow submodule is empty: run git submodule update --init --recursive dataflow" >&2; exit 1; } \
+    && cd /WORK_REPO/CGRA-Flow \
+    && LLVM_DIR_ROOT=/WORK_REPO/llvm-project bash tools/build_dataflow.sh \
+    && dataflow/build/tools/mlir-neura-opt/mlir-neura-opt --help > /dev/null
 RUN cd /WORK_REPO/CGRA-Flow/zeonica \
     && go build -o /usr/local/bin/zeonica-runner /WORK_REPO/CGRA-Flow/tools/zeonica_runner/main.go
 # Pin VectorCGRA to CGRA-Flow's submodule commit (pass

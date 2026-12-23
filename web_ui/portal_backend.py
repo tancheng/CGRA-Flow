@@ -28,9 +28,7 @@ from typing import Any, Optional
 
 import yaml
 
-from common.arch_yaml import FlowList, dump_yaml
-from common.tile_ports import MAX_TILE_PORTS, base_links, tile_port_errors
-from common.constants import fuTypeList
+from common.arch_yaml import dump_yaml
 from common.kernel_runner import (
     compare_against_golden,
     infer_kernel_spec,
@@ -39,44 +37,14 @@ from common.kernel_runner import (
     run_vectorcgra_rtl_simulation,
     run_zeonica_simulation,
 )
+from common.portal_arch import _arch_data_bitwidth, portal_arch_to_neura_yaml
+from common.sverilog_gen import SverilogGenerationError, generate_sverilog
 from common.neura_compiler import NeuraCompiler, NeuraCompilerError, NeuraToolchain
 from common.tool_runners import (
     prepare_openroad_files,
     run_cacti_estimation,
     run_opensta_power_estimation,
 )
-
-# Maps Portal UI camelCase FU keys -> Neura / VectorCGRA canonical FU names.
-UI_FU_TO_NEURA: dict[str, list[str]] = {
-    "add": ["add"],
-    "mul": ["mul"],
-    "div": ["div"],
-    "shift": ["shift"],
-    "logic": ["logic"],
-    "fadd": ["fadd"],
-    "fmul": ["fmul"],
-    "fdiv": ["fdiv"],
-    "cmp": ["cmp"],
-    "sel": ["sel"],
-    "phi": ["phi"],
-    "loop_control": ["loop_control"],
-    "constant": ["constant"],
-    "mem": ["mem"],
-    "mem_indexed": ["mem_indexed"],
-    "return": ["return"],
-    "grant": ["grant"],
-    "alloca": ["alloca"],
-    "type_conv": ["type_conv"],
-    "vfmul": ["vfmul"],
-    "fadd_fadd": ["fadd_fadd"],
-    "fmul_fadd": ["fmul_fadd"],
-    # Portal UI aliases (logic/shift/cmp/sel have their own independent switches)
-    "alu": ["add"],
-    "fp": ["fadd", "fmul", "fdiv"],
-    "memory": ["mem", "mem_indexed", "alloca"],
-    "control": ["phi", "loop_control", "grant", "return"],
-    "const": ["constant"],
-}
 
 # Built-in benchmark name -> relative C/C++ source path inside CGRA-Flow repo.
 BENCHMARK_SOURCES: dict[str, list[str]] = {
@@ -131,27 +99,6 @@ def _safe_id(raw: Any, fallback: str = "default") -> str:
     return cleaned
 
 
-def _arch_data_bitwidth(arch_wrapper: dict[str, Any]) -> int:
-    """Datapath width the UI architecture selects (16 when unset)."""
-    arch = arch_wrapper.get("architecture", arch_wrapper) if isinstance(arch_wrapper, dict) else {}
-    return int(arch.get("dataBitwidth", 16))
-
-
-def _arch_max_ports(arch_wrapper: dict[str, Any]) -> int:
-    """Per-tile port limit of the UI architecture (`maxPortsPerTile`, 8 when unset).
-
-    It is exported as `max_ports_per_tile` so Neura and VectorCGRA check the
-    same number. VectorCGRA tiles have at most MAX_TILE_PORTS ports.
-    """
-    arch = arch_wrapper.get("architecture", arch_wrapper) if isinstance(arch_wrapper, dict) else {}
-    value = arch.get("maxPortsPerTile", MAX_TILE_PORTS)
-    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_TILE_PORTS:
-        raise ValueError(
-            f"maxPortsPerTile is {value!r}, but a tile supports 1 to {MAX_TILE_PORTS} ports"
-        )
-    return value
-
-
 def _get_project_arch(proj: dict[str, Any]) -> dict[str, Any]:
     """Reads architecture JSON from `projects.data` (Portal canonical) with legacy fallback."""
     val = proj.get("data")
@@ -161,332 +108,6 @@ def _get_project_arch(proj: dict[str, Any]) -> dict[str, Any]:
     if isinstance(legacy, dict) and legacy:
         return legacy
     return {}
-
-
-def _extract_tile_fu_types(tile_fus: Any) -> list[str]:
-    if not isinstance(tile_fus, dict):
-        return list(fuTypeList)
-    enabled: list[str] = []
-    seen: set[str] = set()
-    for k, v in tile_fus.items():
-        if not v:
-            continue
-        mapped = UI_FU_TO_NEURA.get(str(k).lower(), [str(k).lower()])
-        for fu in mapped:
-            if fu in fuTypeList and fu not in seen:
-                seen.add(fu)
-                enabled.append(fu)
-    return enabled
-
-
-def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = False) -> list[dict[str, Any]]:
-    """Derives link_overrides from Portal `PEConnections`, plus explicit `link_overrides`.
-
-    Exports disabled links and every same-CGRA link that is not between
-    horizontally or vertically adjacent tiles: diagonals, which a mesh lacks,
-    and skip links between non-adjacent tiles.
-    """
-    pe_lookup: dict[str, tuple[int, int, int, int]] = {}
-    for cg in arch.get("CGRAs") or []:
-        cx = int(cg.get("x", 0))
-        cy = int(cg.get("y", 0))
-        for pe in cg.get("PEs") or []:
-            pid = pe.get("id")
-            if pid:
-                pe_lookup[str(pid)] = (cx, cy, int(pe.get("x", 0)), int(pe.get("y", 0)))
-
-    def link_key(ov: dict[str, Any]) -> tuple[Any, ...]:
-        return tuple(
-            ov.get(k)
-            for k in (
-                "src_cgra_x", "src_cgra_y", "src_tile_x", "src_tile_y",
-                "dst_cgra_x", "dst_cgra_y", "dst_tile_x", "dst_tile_y",
-            )
-        )
-
-    derived: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for conn in arch.get("PEConnections") or []:
-        if not isinstance(conn, dict):
-            continue
-        is_disabled = conn.get("disabled") is True or conn.get("enabled") is False
-        # The UI and MCP write `source`/`destination`; older payloads used `from`/`to`.
-        src_id = (conn.get("source") or conn.get("from") or {}).get("peId")
-        dst_id = (conn.get("destination") or conn.get("to") or {}).get("peId")
-        src = pe_lookup.get(str(src_id)) if src_id else None
-        dst = pe_lookup.get(str(dst_id)) if dst_id else None
-        if not src or not dst:
-            continue
-        if single_cgra_only and not (src[0] == 0 and src[1] == 0 and dst[0] == 0 and dst[1] == 0):
-            continue
-        same_cgra = src[0] == dst[0] and src[1] == dst[1]
-        dx, dy = dst[2] - src[2], dst[3] - src[3]
-        is_cardinal_neighbor = abs(dx) + abs(dy) == 1
-        if not is_disabled and not (same_cgra and not is_cardinal_neighbor):
-            continue
-        pairs = [(src, dst), (dst, src)] if conn.get("bidirectional") is True else [(src, dst)]
-        for a, b in pairs:
-            ov = {
-                "src_cgra_x": a[0],
-                "src_cgra_y": a[1],
-                "dst_cgra_x": b[0],
-                "dst_cgra_y": b[1],
-                "src_tile_x": a[2],
-                "src_tile_y": a[3],
-                "dst_tile_x": b[2],
-                "dst_tile_y": b[3],
-                "existence": not is_disabled,
-            }
-            key = link_key(ov)
-            # A disabled record for the same directed link wins over an enabled one.
-            if key not in derived or is_disabled:
-                derived[key] = ov
-
-    # Explicit link_overrides take precedence over links derived from PEConnections.
-    explicit = [dict(ov) for ov in arch.get("link_overrides") or [] if isinstance(ov, dict)]
-    explicit_keys = {link_key(ov) for ov in explicit}
-    overrides = [ov for key, ov in derived.items() if key not in explicit_keys] + explicit
-    return overrides
-
-
-def _cgra_dims(arch: dict[str, Any], rows: int, cols: int) -> dict[tuple[int, int], tuple[int, int]]:
-    """Rows and columns of each CGRA, falling back to the defaults."""
-    dims = {}
-    for cg in arch.get("CGRAs") or []:
-        cx, cy = int(cg.get("x", 0)), int(cg.get("y", 0))
-        dims[(cx, cy)] = (int(cg.get("perCgraRows", rows)), int(cg.get("perCgraColumns", cols)))
-    return dims
-
-
-def _check_tile_ports(
-    rows: int,
-    cols: int,
-    topology: str,
-    link_overrides: list[dict[str, Any]],
-    cgra_dims: dict[tuple[int, int], tuple[int, int]] | None = None,
-    max_ports: int = MAX_TILE_PORTS,
-) -> None:
-    """Raises ValueError when a tile of any CGRA needs more than `max_ports` ports.
-
-    Each CGRA is checked with its own size (`cgra_dims`, default rows x cols).
-    Only links inside one CGRA count; links between CGRAs use the reserved
-    edge-facing ports.
-    """
-    dims = dict(cgra_dims or {(0, 0): (rows, cols)})
-    per_cgra: dict[tuple[int, int], set] = {}
-
-    def links_of(cgra: tuple[int, int]) -> set:
-        if cgra not in per_cgra:
-            r, c = dims.setdefault(cgra, (rows, cols))
-            per_cgra[cgra] = base_links(r, c, topology)
-        return per_cgra[cgra]
-
-    for cgra in dims:
-        links_of(cgra)
-    for ov in link_overrides:
-        src_cgra = (int(ov.get("src_cgra_x", 0)), int(ov.get("src_cgra_y", 0)))
-        dst_cgra = (int(ov.get("dst_cgra_x", 0)), int(ov.get("dst_cgra_y", 0)))
-        if src_cgra != dst_cgra:
-            continue
-        links = links_of(src_cgra)
-        link = ((int(ov["src_tile_x"]), int(ov["src_tile_y"])), (int(ov["dst_tile_x"]), int(ov["dst_tile_y"])))
-        if ov.get("existence", True):
-            links.add(link)
-        else:
-            links.discard(link)
-    errors = []
-    for cgra, links in sorted(per_cgra.items()):
-        prefix = f"CGRA ({cgra[0]}, {cgra[1]}) " if len(per_cgra) > 1 else ""
-        r, c = dims[cgra]
-        errors += [prefix + e for e in tile_port_errors(r, c, links, max_ports)]
-    if errors:
-        raise ValueError("Too many links on a tile:\n" + "\n".join(errors))
-
-
-def portal_arch_to_neura_yaml(arch_wrapper: dict[str, Any]) -> dict[str, Any]:
-    """Converts Portal UI `architecture` JSON to Neura `architecture.yaml` dict."""
-    arch = arch_wrapper.get("architecture", arch_wrapper) if isinstance(arch_wrapper, dict) else {}
-    cgras = arch.get("CGRAs") or []
-    first_cgra = cgras[0] if cgras else {}
-
-    rows = int(first_cgra.get("perCgraRows", 4))
-    cols = int(first_cgra.get("perCgraColumns", 4))
-    ctrl_mem = max(int(first_cgra.get("configMemoryEntries", 16)), 1)
-    max_ports = _arch_max_ports(arch)
-    topo = str(first_cgra.get("intraTopology", arch.get("interTopology", "mesh"))).lower()
-    if topo not in ("mesh", "ring", "king_mesh"):
-        topo = "mesh"
-
-    data: dict[str, Any] = {
-        "architecture": {"name": str(arch.get("name", "NeuraMultiCgra")), "version": "1.0"},
-        "multi_cgra_defaults": {"base_topology": topo, "rows": 1, "columns": 1},
-        "per_cgra_defaults": {
-            "rows": rows,
-            "columns": cols,
-            "ctrl_mem_items": ctrl_mem,
-            "max_ports_per_tile": max_ports,
-            "base_topology": topo,
-        },
-        "tile_defaults": {
-            "num_registers": 32,
-            "fu_types": FlowList(list(fuTypeList)),
-        },
-        "link_defaults": {"latency": 1, "bandwidth": _arch_data_bitwidth(arch)},
-    }
-
-    # VectorCGRA CgraRTL connects DataMemControllerRTL only to left-column (tx == 0)
-    # and bottom-row (ty == 0) tiles; strip LOAD/STORE ("mem", "mem_indexed") from
-    # interior tiles (tx > 0 and ty > 0) so Neura never schedules memory ops onto
-    # tiles whose SRAM ports are tied off in RTL.
-    _sram_only_fus = {"mem", "mem_indexed"}
-    tile_overrides: list[dict[str, Any]] = []
-    seen_xy: set[tuple[int, int]] = set()
-    for pe in first_cgra.get("PEs") or []:
-        tx = int(pe.get("x", 0))
-        ty = int(pe.get("y", 0))
-        seen_xy.add((tx, ty))
-        if pe.get("disabled"):
-            tile_overrides.append(
-                {"cgra_x": 0, "cgra_y": 0, "tile_x": tx, "tile_y": ty, "existence": False}
-            )
-        else:
-            fus = (
-                _extract_tile_fu_types(pe.get("tileFunctionalUnits"))
-                if isinstance(pe.get("tileFunctionalUnits"), dict)
-                else list(fuTypeList)
-            )
-            if tx > 0 and ty > 0:
-                fus = [f for f in fus if f not in _sram_only_fus]
-            if not fus:
-                # Neura reads an empty fu_types override as "keep the defaults".
-                raise ValueError(
-                    f"Tile ({tx},{ty}) has no functional units left: interior tiles have no "
-                    "SRAM port, so mem/mem_indexed are removed. Enable another FU or disable the tile."
-                )
-            if set(fus) != set(fuTypeList):
-                tile_overrides.append(
-                    {
-                        "cgra_x": 0,
-                        "cgra_y": 0,
-                        "tile_x": tx,
-                        "tile_y": ty,
-                        "fu_types": FlowList(fus),
-                        "num_registers": 32,
-                        "existence": True,
-                    }
-                )
-    for ty in range(1, rows):
-        for tx in range(1, cols):
-            if (tx, ty) not in seen_xy:
-                fus = [f for f in fuTypeList if f not in _sram_only_fus]
-                tile_overrides.append(
-                    {
-                        "cgra_x": 0,
-                        "cgra_y": 0,
-                        "tile_x": tx,
-                        "tile_y": ty,
-                        "fu_types": FlowList(fus),
-                        "num_registers": 32,
-                        "existence": True,
-                    }
-                )
-    if tile_overrides:
-        data["tile_overrides"] = tile_overrides
-    link_overrides = _extract_link_overrides(arch, single_cgra_only=True)
-    _check_tile_ports(rows, cols, topo, link_overrides, max_ports=max_ports)
-    if link_overrides:
-        data["link_overrides"] = link_overrides
-    return data
-
-
-def portal_arch_to_vector_cgra_yaml(arch_wrapper: dict[str, Any]) -> dict[str, Any]:
-    """Converts Portal UI `architecture` JSON to VectorCGRA `arch.yaml` dict."""
-    arch = arch_wrapper.get("architecture", arch_wrapper) if isinstance(arch_wrapper, dict) else {}
-    cgras = arch.get("CGRAs") or []
-    first_cgra = cgras[0] if cgras else {}
-
-    mc_rows = int(arch.get("multiCgraRows", 1))
-    mc_cols = int(arch.get("multiCgraColumns", 1))
-    rows = int(first_cgra.get("perCgraRows", 4))
-    cols = int(first_cgra.get("perCgraColumns", 4))
-    cfg_mem = max(int(first_cgra.get("configMemoryEntries", 16)), 1)
-    sram_banks = max(int(first_cgra.get("sramBanks", 4)), 1)
-    max_ports = _arch_max_ports(arch)
-    topo = str(arch.get("interTopology", "mesh")).lower()
-    if topo not in ("mesh", "ring", "king_mesh"):
-        topo = "mesh"
-    intra_topo = str(first_cgra.get("intraTopology", arch.get("interTopology", "mesh"))).lower()
-    intra_topo = "king_mesh" if intra_topo == "king_mesh" else "mesh"
-
-    data: dict[str, Any] = {
-        "architecture": {"name": str(arch.get("name", "NeuraMultiCgra")), "version": "1.0"},
-        "multi_cgra_defaults": {
-            "base_topology": topo,
-            "rows": mc_rows,
-            "columns": mc_cols,
-            "memory": {
-                "capacity": int(arch.get("totalSramKb", 256)),
-                "data bitwidth": _arch_data_bitwidth(arch),
-                "vector lanes": int(arch.get("vectorLanes", 1)),
-            },
-        },
-        "cgra_defaults": {
-            "rows": rows,
-            "columns": cols,
-            "configMemSize": cfg_mem,
-            "per bank sram": sram_banks,
-            # Intra-CGRA links: a mesh leaves out the diagonals.
-            "base_topology": intra_topo,
-            "max_ports_per_tile": max_ports,
-        },
-        "tile_defaults": {
-            "num_registers": 16,
-            "fu_types": FlowList(list(fuTypeList)),
-        },
-    }
-
-    cgra_overrides: list[dict[str, Any]] = []
-    tile_overrides: list[dict[str, Any]] = []
-    for cg in cgras:
-        cx = int(cg.get("x", 0))
-        cy = int(cg.get("y", 0))
-        cg_rows = int(cg.get("perCgraRows", rows))
-        cg_cols = int(cg.get("perCgraColumns", cols))
-        if cg_rows != rows or cg_cols != cols:
-            cgra_overrides.append(
-                {"cgra_x": cx, "cgra_y": cy, "rows": cg_rows, "columns": cg_cols}
-            )
-        for pe in cg.get("PEs") or []:
-            tx = int(pe.get("x", 0))
-            ty = int(pe.get("y", 0))
-            if pe.get("disabled"):
-                tile_overrides.append(
-                    {"cgra_x": cx, "cgra_y": cy, "tile_x": tx, "tile_y": ty, "existence": False}
-                )
-            elif isinstance(pe.get("tileFunctionalUnits"), dict):
-                fus = _extract_tile_fu_types(pe.get("tileFunctionalUnits"))
-                if set(fus) != set(fuTypeList):
-                    tile_overrides.append(
-                        {
-                            "cgra_x": cx,
-                            "cgra_y": cy,
-                            "tile_x": tx,
-                            "tile_y": ty,
-                            "fu_types": FlowList(fus),
-                            "existence": True,
-                        }
-                    )
-
-    if cgra_overrides:
-        data["cgra_overrides"] = cgra_overrides
-    if tile_overrides:
-        data["tile_overrides"] = tile_overrides
-    link_overrides = _extract_link_overrides(arch, single_cgra_only=False)
-    _check_tile_ports(
-        rows, cols, intra_topo, link_overrides, _cgra_dims(arch, rows, cols), max_ports
-    )
-    if link_overrides:
-        data["link_overrides"] = link_overrides
-    return data
 
 
 def _default_portal_project() -> dict[str, Any]:
@@ -878,156 +499,22 @@ class PortalBackend:
         verilog_dir = self._project_verilog_dir(proj.get("id"))
         if verilog_dir.exists():
             shutil.rmtree(verilog_dir)
-        verilog_dir.mkdir(parents=True, exist_ok=True)
-
-        arch_dict = portal_arch_to_vector_cgra_yaml(_get_project_arch(proj))
-        arch_path = verilog_dir / "arch.yaml"
-        dump_yaml(arch_dict, arch_path)
-
-        mc_def = arch_dict.get("multi_cgra_defaults") or {}
-        data_nbits = int((mc_def.get("memory") or {}).get("data bitwidth", 16))
-        if data_nbits not in (8, 16, 32):
-            raise ValueError(
-                f"Unsupported dataBitwidth = {data_nbits}. Supported values are 8, 16, or 32."
+        try:
+            result = generate_sverilog(
+                _get_project_arch(proj), verilog_dir, vectorcgra_parent=self.repo_root
             )
-        mc_rows = int(mc_def.get("rows", 1))
-        mc_cols = int(mc_def.get("columns", 1))
-        num_cgras = mc_rows * mc_cols
-        if mc_rows > mc_cols:
-            raise ValueError(
-                f"VectorCGRA requires Multi-CGRA rows <= columns (got {mc_rows}x{mc_cols}). "
-                f"Please use {mc_cols}x{mc_rows} instead."
-            )
-
-        helper = f"""
-import os, sys
-sys.path.insert(0, {str(self.repo_root)!r})
-from pymtl3 import mk_bits, clog2
-from pymtl3.passes.backends.verilog import VerilogPlaceholderPass, VerilogTranslationPass
-from VectorCGRA.multi_cgra.test import MeshMultiCgraTemplateRTL_test
-from VectorCGRA.cgra.test import CgraTemplateRTL_test
-
-def _translate_only_config(model, cmdline_opts, duts=None):
-    for name in (duts if duts else ['dut']):
-        sub = getattr(model, name, None)
-        if sub is not None:
-            sub.set_metadata(VerilogTranslationPass.enable, True)
-    model.apply(VerilogPlaceholderPass())
-    model.apply(VerilogTranslationPass())
-    return model
-
-def _noop_run_sim(test_harness, max_cycles=200):
-    print("Translation-only SVerilog generation completed.")
-
-MeshMultiCgraTemplateRTL_test.config_model_with_cmdline_opts = _translate_only_config
-MeshMultiCgraTemplateRTL_test.run_sim = _noop_run_sim
-CgraTemplateRTL_test.config_model_with_cmdline_opts = _translate_only_config
-CgraTemplateRTL_test.run_sim = _noop_run_sim
-
-opts = {{
-    'test_verilog': '',
-    'test_yosys_verilog': '',
-    'dump_textwave': False,
-    'dump_vcd': False,
-    'dump_vtb': False,
-    'max_cycles': None,
-}}
-# 1) Always generate single-CGRA CgraTemplateRTL (needed by Synthesis & OpenROAD Layout)
-from VectorCGRA.multi_cgra.arch_parser.ArchParser import ArchParser as _SingleArchParser
-_single_cgra_param = _SingleArchParser({str(arch_path)!r}).get_simplest_cgra_param()
-try:
-    CgraTemplateRTL_test.test_cgra_universal(opts, {str(arch_path)!r}, _single_cgra_param, data_nbits={data_nbits})
-except TypeError:
-    MeshMultiCgraTemplateRTL_test.test_simplified_multi_cgra(opts, {str(arch_path)!r})
-
-# 2) For any Multi-CGRA (>= 2 CGRAs, including 1x2, 2x1, 2x2, hetero) and any configMemSize,
-#    translate MeshMultiCgraTemplateRTL directly without hardcoded 2x2 test packets or fixed 4-bit CtrlAddrType.
-if {num_cgras} >= 2:
-    from VectorCGRA.multi_cgra.arch_parser.ArchParser import ArchParser
-    from VectorCGRA.multi_cgra.MeshMultiCgraTemplateRTL import MeshMultiCgraTemplateRTL
-    from VectorCGRA.fu.flexible.FlexibleFuRTL import FlexibleFuRTL
-    from VectorCGRA.fu.single.AdderRTL import AdderRTL
-    from VectorCGRA.fu.single.MulRTL import MulRTL
-    from VectorCGRA.fu.single.LogicRTL import LogicRTL
-    from VectorCGRA.fu.single.ShifterRTL import ShifterRTL
-    from VectorCGRA.fu.single.PhiRTL import PhiRTL
-    from VectorCGRA.fu.single.CompRTL import CompRTL
-    from VectorCGRA.fu.single.GrantRTL import GrantRTL
-    from VectorCGRA.fu.single.MemUnitRTL import MemUnitRTL
-    from VectorCGRA.fu.single.SelRTL import SelRTL
-    from VectorCGRA.fu.single.RetRTL import RetRTL
-    from VectorCGRA.fu.float.FpAddRTL import FpAddRTL
-    from VectorCGRA.fu.float.FpMulRTL import FpMulRTL
-    from VectorCGRA.fu.triple.ThreeMulAdderShifterRTL import ThreeMulAdderShifterRTL
-    from VectorCGRA.fu.double.SeqMulAdderRTL import SeqMulAdderRTL
-    from VectorCGRA.fu.vector.VectorMulComboRTL import VectorMulComboRTL
-    from VectorCGRA.fu.vector.VectorAdderComboRTL import VectorAdderComboRTL
-    from VectorCGRA.lib.messages import mk_data, mk_ctrl, mk_cgra_payload, mk_intra_cgra_pkt
-
-    arch_parser = ArchParser({str(arch_path)!r})
-    mc = arch_parser.parse_multi_cgra_param()
-    cgras_flat = [c for row in mc.cgras for c in row]
-    n_cgras = mc.rows * mc.cols
-    largest = max(cgras_flat, key=lambda c: c.rows * c.columns)
-    num_tiles = largest.rows * largest.columns
-    ctrl_mem_size = max(max(int(c.configMemSize) for c in cgras_flat), 2)
-    num_banks_per_cgra = 2
-    data_mem_size_per_bank = 32
-    data_mem_size_global = data_mem_size_per_bank * num_banks_per_cgra * n_cgras
-    per_cgra_data_size = data_mem_size_global // n_cgras
-    controller2addr_map = {{i: [i * per_cgra_data_size, (i + 1) * per_cgra_data_size - 1] for i in range(n_cgras)}}
-
-    DataType = mk_data({data_nbits}, 1)
-    DataAddrType = mk_bits(clog2(data_mem_size_global))
-    CtrlType = mk_ctrl(4, 2, 8, 8, 16)
-    CtrlAddrType = mk_bits(clog2(ctrl_mem_size))
-    CgraPayloadType = mk_cgra_payload(DataType, DataAddrType, CtrlType, CtrlAddrType)
-    IntraCgraPktType = mk_intra_cgra_pkt(mc.cols, mc.rows, num_tiles, CgraPayloadType)
-    FuList = [AdderRTL, MulRTL, LogicRTL, ShifterRTL, PhiRTL, CompRTL, GrantRTL, MemUnitRTL, SelRTL, RetRTL, FpAddRTL, FpMulRTL, SeqMulAdderRTL, VectorMulComboRTL, VectorAdderComboRTL]
-
-    id2validTiles = {{i: c.getValidTiles() for i, c in enumerate(cgras_flat)}}
-    id2validLinks = {{i: c.getValidLinks() for i, c in enumerate(cgras_flat)}}
-    id2dataSPM = {{i: c.dataSPM for i, c in enumerate(cgras_flat)}}
-    id2ctrlMemSize_map = {{i: c.configMemSize for i, c in enumerate(cgras_flat)}}
-    id2cgraSize_map = {{i: [c.rows, c.columns] for i, c in enumerate(cgras_flat)}}
-
-    th = MeshMultiCgraTemplateRTL_test.TestHarness(
-        MeshMultiCgraTemplateRTL, FlexibleFuRTL, FuList, IntraCgraPktType,
-        mc.rows, mc.cols, ctrl_mem_size, data_mem_size_global,
-        data_mem_size_per_bank, num_banks_per_cgra, 16,
-        [], [], 1, 1,
-        id2ctrlMemSize_map, id2cgraSize_map,
-        id2validTiles, id2validLinks, id2dataSPM,
-        True, controller2addr_map, [], lambda a, b: True,
-    )
-    th.elaborate()
-    _translate_only_config(th, opts, duts=['dut'])
-"""
-        proc = subprocess.run(
-            [sys.executable, "-c", helper],
-            cwd=str(verilog_dir),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(proc.stderr[-1500:] or proc.stdout[-1500:] or "SVerilog generation failed")
-
-        cgra_v_files = sorted(verilog_dir.glob("CgraTemplateRTL__*.v"))
-        if cgra_v_files:
-            shutil.copy2(cgra_v_files[0], verilog_dir / "design.v")
+        except SverilogGenerationError as exc:
+            raise RuntimeError(str(exc)) from exc
 
         verilog_files: list[dict[str, Any]] = []
-        multi_v_files = sorted(verilog_dir.glob("MeshMultiCgraTemplateRTL__*.v"))
-        candidates = (multi_v_files + cgra_v_files) or sorted(verilog_dir.glob("*.v"))
-        for vf in candidates[:2]:
+        for vf in result.verilog_files:
             url = self._store_artifact("verilog-files", f"{job_id}/{vf.name}", vf.read_bytes())
             verilog_files.append({"name": vf.name, "publicUrl": url})
 
         self._update_job(
             job_id,
             status="success",
-            info={"verilog_files": verilog_files, "stdout": proc.stdout[-4000:]},
+            info={"verilog_files": verilog_files, "stdout": result.stdout[-4000:]},
         )
 
     def _run_tests(self, job: dict[str, Any]) -> None:

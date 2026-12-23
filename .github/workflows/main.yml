@@ -63,7 +63,7 @@ jobs:
         pip install wheel
         pip install -U git+https://github.com/pymtl/pymtl3.git@23b906c0
         pip install -U git+https://github.com/cornell-brg/pymtl3-net.git@f843934
-        pip install hypothesis
+        pip install "hypothesis<6.177"  # 6.177+ breaks pymtl3 hypothesis integration (ConjectureData.draw label kwarg)
         pip install pytest
         pip install py-markdown-table
         pip install PyYAML

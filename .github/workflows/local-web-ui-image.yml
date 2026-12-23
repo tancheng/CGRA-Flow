@@ -6,8 +6,10 @@ on:
     paths:
       - "common/**"
       - "web_ui/**"
+      - "dataflow"
       - "tools/rtl2layout.sh"
       - "tools/build_dataflow.sh"
+      - "tools/cmake/**"
       - "docker/Dockerfile.local-web-ui"
       - "VectorCGRA"
       - "dataflow"
@@ -28,6 +30,11 @@ jobs:
     steps:
       - name: Checkout CGRA-Flow
         uses: actions/checkout@v4
+
+      # The image builds Neura from the pinned dataflow submodule (and its
+      # benchmark submodules); the other submodules come from the base image.
+      - name: Check out the dataflow submodule
+        run: git submodule update --init --recursive --depth 1 dataflow
 
       - name: Log in to GHCR
         uses: docker/login-action@v3

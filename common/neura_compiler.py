@@ -71,6 +71,32 @@ class NeuraCompilerError(RuntimeError):
     """Raised when a Neura compilation, DFG extraction, or mapping step fails."""
 
 
+
+# A diagnostic line is `<file>:<line>[:<col>]: error: <message>` or a bare `error: <message>`;
+# anchoring at the line start skips `error: ` inside printed IR attributes.
+_MLIR_ERROR_RE = re.compile(r"^(?:.+?:\d+(?::\d+)?: )?error: (.+)$", re.MULTILINE)
+
+
+def summarize_tool_errors(stderr: str, stdout: str = "", tail_chars: int = 1500) -> str:
+    """Returns the reason a Neura tool failed.
+
+    The MLIR diagnostics (``<loc>: error: <message>``) state why mapping
+    failed, e.g. that the minimum II exceeds the control memory items or that
+    no tile has a needed function unit. They sit among tens of kilobytes of
+    pass debug output, so only those lines are kept. Falls back to the tail of
+    the output when the tool emitted no diagnostic.
+    """
+    text = "\n".join(part for part in (stderr, stdout) if part)
+    messages: list[str] = []
+    for match in _MLIR_ERROR_RE.finditer(text):
+        message = match.group(1).strip()
+        if message and message not in messages:
+            messages.append(message)
+    if messages:
+        return "\n".join(messages)
+    # Without a diagnostic, stderr (where tools report failures) beats stdout.
+    return (stderr.strip() or stdout.strip())[-tail_chars:]
+
 @dataclass(frozen=True)
 class NeuraToolchain:
     """Resolved paths to LLVM 20, Neura (`dataflow`), and Graphviz binaries."""
@@ -816,7 +842,7 @@ class NeuraCompiler:
                 backtrack_config=resolved_backtrack,
                 stdout=stdout,
                 stderr=stderr,
-                error_message=(stderr or stdout or f"mlir-neura-opt exited with code {rc}").strip(),
+                error_message=summarize_tool_errors(stderr, stdout) or f"mlir-neura-opt exited with code {rc}",
             )
 
         mapped_text = mapped_mlir_path.read_text(encoding="utf-8", errors="replace")

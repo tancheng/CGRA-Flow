@@ -161,6 +161,10 @@ def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = Fa
     return overrides
 
 
+# Largest CGRA (in tiles), and largest CGRA grid, the port check accepts.
+MAX_CGRA_TILES = 64 * 64
+
+
 def _cgra_dims(
     arch: dict[str, Any], rows: int, cols: int, mc_rows: int = 1, mc_cols: int = 1
 ) -> dict[tuple[int, int], tuple[int, int]]:
@@ -169,6 +173,8 @@ def _cgra_dims(
     CGRAs the UI does not list are built from the defaults, so they are
     checked with the default size too.
     """
+    if mc_rows * mc_cols > MAX_CGRA_TILES:
+        raise ValueError(f"The CGRA grid is {mc_cols}x{mc_rows}; it has at most {MAX_CGRA_TILES} CGRAs.")
     dims = {(cx, cy): (rows, cols) for cy in range(mc_rows) for cx in range(mc_cols)}
     for cg in arch.get("CGRAs") or []:
         cx, cy = int(cg.get("x", 0)), int(cg.get("y", 0))
@@ -196,6 +202,10 @@ def _check_tile_ports(
     def links_of(cgra: tuple[int, int]) -> set:
         if cgra not in per_cgra:
             r, c = dims.setdefault(cgra, (rows, cols))
+            # The check walks every tile, so a bogus size must not stall it.
+            if r * c > MAX_CGRA_TILES:
+                raise ValueError(
+                    f"CGRA {cgra} is {c}x{r}; a CGRA has at most {MAX_CGRA_TILES} tiles.")
             per_cgra[cgra] = base_links(r, c, topology)
         return per_cgra[cgra]
 

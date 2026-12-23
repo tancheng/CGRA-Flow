@@ -156,6 +156,21 @@ def test_rtl_verify_uses_the_width_the_mapping_was_exported_with(tmp_path: Path)
     assert _mapped_data_bitwidth(arch, 16) == 16
 
 
+def test_port_check_refuses_a_cgra_too_large_to_walk():
+    from common.portal_arch import _cgra_dims, _check_tile_ports
+
+    try:
+        _check_tile_ports(10**9, 10**9, "mesh", [])
+        raise AssertionError("Expected ValueError for a huge CGRA")
+    except ValueError as e:
+        assert "at most 4096 tiles" in str(e)
+    try:
+        _cgra_dims({}, 4, 4, 10**6, 10**6)
+        raise AssertionError("Expected ValueError for a huge grid")
+    except ValueError as e:
+        assert "at most 4096 CGRAs" in str(e)
+
+
 def test_http_server_portal_db_and_csrf_guards(tmp_path: Path):
     import urllib.error
 

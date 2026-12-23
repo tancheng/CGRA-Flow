@@ -37,7 +37,7 @@ from common.kernel_runner import (
     run_vectorcgra_rtl_simulation,
     run_zeonica_simulation,
 )
-from common.portal_arch import portal_arch_to_neura_yaml
+from common.portal_arch import _arch_data_bitwidth, portal_arch_to_neura_yaml
 from common.sverilog_gen import SverilogGenerationError, generate_sverilog
 from common.neura_compiler import NeuraCompiler, NeuraCompilerError, NeuraToolchain
 from common.tool_runners import (
@@ -121,6 +121,15 @@ def _default_portal_project() -> dict[str, Any]:
         "created_at": now,
         "updated_at": now,
     }
+
+
+def _mapped_data_bitwidth(arch_yaml: Path, default: int) -> int:
+    """Data width a mapping was exported with (its links' bandwidth)."""
+    try:
+        data = yaml.safe_load(arch_yaml.read_text(encoding="utf-8")) or {}
+        return int((data.get("link_defaults") or {})["bandwidth"])
+    except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError, AttributeError):
+        return default
 
 
 class PortalBackend:
@@ -233,6 +242,14 @@ class PortalBackend:
                         item.setdefault("info", {})
                         item.setdefault("error_message", None)
                     prepared.append(item)
+
+                # Ids are unique, like a primary key. A job's files live under
+                # its id, so reusing one would mix two runs' artifacts.
+                taken = {str(r.get("id")) for r in rows}
+                for item in prepared:
+                    if item["id"] in taken:
+                        raise ValueError(f"A row with id {item['id']!r} already exists in {table}.")
+                    taken.add(item["id"])
 
                 inserted: list[dict[str, Any]] = []
                 for item in prepared:
@@ -1025,6 +1042,10 @@ class PortalBackend:
         job_id = _safe_id(job["id"], "job")
         jinfo = job.get("info") or {}
         t0 = time.time()
+        # Simulate the datapath width the generated hardware uses. A mapping
+        # records the width it was exported with; older jobs fall back to the
+        # project's current setting.
+        project_bitwidth = _arch_data_bitwidth(_get_project_arch(proj))
 
         # Pin a single mapping job for the entire batch so concurrent mappings cannot split it.
         req_mapping_id = jinfo.get("mapping_job_id")
@@ -1091,6 +1112,8 @@ class PortalBackend:
                     self._resolve_mapped_kernel(per_job, proj)
                 )
                 last_map_id = map_id
+                map_arch_yaml = self.work_root / "jobs" / map_id / "architecture.yaml"
+                data_bitwidth = _mapped_data_bitwidth(map_arch_yaml, project_bitwidth)
 
                 safe_b = _safe_id(resolved_bench, "bench")
                 work_dir = self.work_root / "jobs" / job_id / "verify_kernel_rtl" / safe_b
@@ -1123,8 +1146,11 @@ class PortalBackend:
                     max_cycles=max_cycles,
                     backend=str(jinfo.get("backend") or "auto"),
                     cache_dir=self.work_root / "verilator_cache",
+                    arch_yaml=map_arch_yaml,
+                    data_bitwidth=data_bitwidth,
                 )
-                comparison = compare_against_golden(spec, golden, rtl_res)
+                comparison = compare_against_golden(
+                    spec, golden, rtl_res, data_bitwidth=data_bitwidth)
                 ok = bool(comparison["passed"])
                 if ok:
                     passed_count += 1

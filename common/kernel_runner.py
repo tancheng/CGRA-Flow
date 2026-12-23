@@ -43,6 +43,13 @@ def to_int32(v: int) -> int:
     return v - (1 << 32) if (v & 0x80000000) else v
 
 
+def wrap_signed(v: int, nbits: int) -> int:
+    """Wraps v to an nbits-wide two's-complement value, as the datapath stores it."""
+    mask = (1 << nbits) - 1
+    v = int(v) & mask
+    return v - (1 << nbits) if (v >> (nbits - 1)) & 1 else v
+
+
 @dataclass
 class ArgSpec:
     index: int
@@ -404,17 +411,27 @@ def compare_against_golden(
     spec: KernelRunSpec,
     golden: dict[str, Any],
     actual: dict[str, Any],
+    data_bitwidth: int = 32,
 ) -> dict[str, Any]:
-    """Compares simulator/RTL memory image and return value against C Golden."""
-    g_mem = golden["memory"]
+    """Compares simulator/RTL memory image and return value against C Golden.
+
+    ``data_bitwidth`` is the width of the datapath that produced ``actual``.
+    The golden values (computed with 32-bit ints) are wrapped to that width
+    first, which matches the hardware for add/sub/mul/logic. Kernels that
+    divide, shift right or compare values that do not fit can still differ.
+    """
+    def fit(v: Any) -> Any:
+        return wrap_signed(v, data_bitwidth) if isinstance(v, int) and data_bitwidth < 32 else v
+
+    g_mem = [fit(v) for v in golden["memory"]]
     a_mem = actual.get("memory") or []
     guard_set = set(spec.guard_addrs)
 
     stray_writes: list[dict[str, int]] = []
     for addr in spec.guard_addrs:
         got = a_mem[addr] if addr < len(a_mem) else None
-        if got != GUARD_WORD:
-            stray_writes.append({"addr": addr, "expected": GUARD_WORD, "actual": got})
+        if got != fit(GUARD_WORD):
+            stray_writes.append({"addr": addr, "expected": fit(GUARD_WORD), "actual": got})
 
     arrays_report: list[dict[str, Any]] = []
     total_mismatches = 0
@@ -427,7 +444,7 @@ def compare_against_golden(
             addr = arg.base + offset
             exp = g_mem[addr]
             got = a_mem[addr] if addr < len(a_mem) else None
-            if exp != spec.initial_memory[addr]:
+            if exp != fit(spec.initial_memory[addr]):
                 changed_from_init = True
             if got != exp:
                 total_mismatches += 1
@@ -446,7 +463,7 @@ def compare_against_golden(
 
     ret_report = None
     if spec.returns_value:
-        exp_ret = golden["return"]
+        exp_ret = fit(golden["return"])
         got_ret = actual.get("return")
         ret_ok = (got_ret == exp_ret) and (actual.get("returned", True) is not False)
         ret_report = {
@@ -570,7 +587,7 @@ def run_zeonica_simulation(
 
 
 _VCGRA_SUBPROCESS_SCRIPT = r"""
-import json, math, sys, time, yaml
+import hashlib, json, math, re, sys, time, yaml
 from pathlib import Path
 
 repo_root = str(Path(sys.argv[1]).resolve())
@@ -580,6 +597,17 @@ out_path = str(Path(sys.argv[4]).resolve())
 max_cycles = int(sys.argv[5])
 req_backend = sys.argv[6] if len(sys.argv) > 6 else "auto"
 cache_root = Path(sys.argv[7]).resolve() if len(sys.argv) > 7 and sys.argv[7] else None
+# Neura architecture.yaml the kernel was mapped onto; needed for skip links.
+arch_path = Path(sys.argv[8]).resolve() if len(sys.argv) > 8 and sys.argv[8] else None
+# Datapath width of the generated hardware (8, 16 or 32).
+data_nbits = int(sys.argv[9]) if len(sys.argv) > 9 and sys.argv[9] else 32
+if data_nbits not in (8, 16, 32):
+    sys.exit(f"Unsupported data bitwidth {data_nbits}; use 8, 16 or 32.")
+data_mask = (1 << data_nbits) - 1
+
+def to_signed(v):
+    v = int(v) & data_mask
+    return v - (1 << data_nbits) if (v >> (data_nbits - 1)) & 1 else v
 
 import fcntl, os, shutil
 if not shutil.which("verilator") and Path("/WORK_REPO/verilator/bin/verilator").is_file():
@@ -597,6 +625,8 @@ try:
 except ImportError:
     finalize_verilator = lambda th: None
 from VectorCGRA.cgra.CgraRTL import CgraRTL
+from VectorCGRA.cgra.CgraTemplateRTL import CgraTemplateRTL
+from VectorCGRA.multi_cgra.arch_parser.ArchParser import ArchParser
 from VectorCGRA.fu.flexible.FlexibleFuRTL import FlexibleFuRTL
 from VectorCGRA.fu.single.AdderRTL import AdderRTL
 from VectorCGRA.fu.single.CompRTL import CompRTL
@@ -664,28 +694,45 @@ class Harness(Component):
         s.collector = Collector(CtrlPktType)
         s.num_queries = len(query_pkts)
 
-        s.dut = CgraRTL(
-            cfg["CgraPayloadType"],
-            cfg["num_cgra_rows"], cfg["num_cgra_columns"],
-            width, height, cfg["ctrl_mem_size"],
-            cfg["data_mem_size_global"], cfg["data_mem_size_per_bank"],
-            cfg["num_banks_per_cgra"], cfg["num_registers_per_reg_bank"],
-            cfg["ctrl_mem_size"], 0, True,
-            FlexibleFuRTL, cfg["fu_list"], cfg["cgra_topology"],
-            cfg["controller2addr_map"], cfg["idTo2d_map"],
-            is_multi_cgra=False,
-        )
+        param = cfg["param_cgra"]
+        if param is not None:
+            # Skip links: build the fabric from the architecture's tiles and links.
+            s.dut = CgraTemplateRTL(
+                cfg["CgraPayloadType"],
+                cfg["num_cgra_rows"], cfg["num_cgra_columns"],
+                param.rows, param.columns, cfg["ctrl_mem_size"],
+                cfg["data_mem_size_global"], cfg["data_mem_size_per_bank"],
+                cfg["num_banks_per_cgra"], cfg["num_registers_per_reg_bank"],
+                cfg["ctrl_mem_size"], 0, True,
+                FlexibleFuRTL, cfg["fu_list"],
+                param.getValidTiles(), param.getValidLinks(), param.dataSPM,
+                cfg["controller2addr_map"], cfg["idTo2d_map"],
+                is_multi_cgra=False,
+            )
+        else:
+            s.dut = CgraRTL(
+                cfg["CgraPayloadType"],
+                cfg["num_cgra_rows"], cfg["num_cgra_columns"],
+                width, height, cfg["ctrl_mem_size"],
+                cfg["data_mem_size_global"], cfg["data_mem_size_per_bank"],
+                cfg["num_banks_per_cgra"], cfg["num_registers_per_reg_bank"],
+                cfg["ctrl_mem_size"], 0, True,
+                FlexibleFuRTL, cfg["fu_list"], cfg["cgra_topology"],
+                cfg["controller2addr_map"], cfg["idTo2d_map"],
+                is_multi_cgra=False,
+            )
         s.dut.cgra_id //= 0
         s.collector.recv //= s.dut.send_to_cpu_pkt
         s.dut.address_lower //= DataAddrType(cfg["controller2addr_map"][0][0])
         s.dut.address_upper //= DataAddrType(cfg["controller2addr_map"][0][1])
 
-        for col in range(width):
+        # CgraTemplateRTL has no boundary ports in single-CGRA mode.
+        for col in (range(width) if param is None else ()):
             for side in ("north", "south"):
                 getattr(s.dut, f"send_data_on_boundary_{side}")[col].rdy //= 0
                 getattr(s.dut, f"recv_data_on_boundary_{side}")[col].val //= 0
                 getattr(s.dut, f"recv_data_on_boundary_{side}")[col].msg //= DataType()
-        for row in range(height):
+        for row in (range(height) if param is None else ()):
             for side in ("west", "east"):
                 getattr(s.dut, f"send_data_on_boundary_{side}")[row].rdy //= 0
                 getattr(s.dut, f"recv_data_on_boundary_{side}")[row].val //= 0
@@ -757,12 +804,75 @@ uses_diag_links = any(
     for op in inst.get("operations", [])
     for o in (op.get("src_operands", []) + op.get("dst_operands", []))
 )
-cgra_topology = "KingMesh" if uses_diag_links else "Mesh"
-num_tile_inports = num_tile_outports = 8 if uses_diag_links else 4
+# Ports named "X<dx>Y<dy>" lead to non-adjacent tiles (skip links). CgraRTL
+# only wires a mesh or king mesh, so those kernels run on CgraTemplateRTL built
+# from the same architecture Neura mapped onto.
+_skip_port_re = re.compile(r"^X-?\d+Y-?\d+$")
+uses_skip_links = any(
+    _skip_port_re.match(str(o.get("operand", "")).upper())
+    for core in arr.get("cores", [])
+    for entry in core.get("entries", [])
+    for inst in entry.get("instructions", [])
+    for op in inst.get("operations", [])
+    for o in (op.get("src_operands", []) + op.get("dst_operands", []))
+)
+param_cgra = None
+vcgra_arch_text = ""
+if uses_skip_links:
+    if arch_path is None or not arch_path.is_file():
+        sys.exit("The kernel uses links between non-adjacent tiles, but no architecture "
+                 "file was given to build them in RTL.")
+    if "GEP_2D" in opcodes:
+        sys.exit("GEP_2D is not supported on architectures with skip links yet.")
+    neura_arch = yaml.safe_load(arch_path.read_text()) or {}
+    neura_per_cgra = neura_arch.get("per_cgra_defaults") or {}
+    base_topology = str(neura_per_cgra.get("base_topology", "mesh")).lower()
+    tile_fu_types = ["add", "mul", "logic", "shift", "phi", "constant", "cmp",
+                     "grant", "mem", "sel", "return"]
+    if DivRTL in fu_list:
+        tile_fu_types.append("div")
+    link_keys = ("src_cgra_x", "src_cgra_y", "dst_cgra_x", "dst_cgra_y",
+                 "src_tile_x", "src_tile_y", "dst_tile_x", "dst_tile_y", "existence")
+    vcgra_arch = {
+        "multi_cgra_defaults": {"rows": 1, "columns": 1},
+        "cgra_defaults": {
+            "rows": height, "columns": width,
+            "configMemSize": max(32, next_pow2(ii + 1)),
+            # Same choice as the design exporter: VectorCGRA builds a ring
+            # inside a CGRA as a mesh.
+            "base_topology": "king_mesh" if base_topology == "king_mesh" else "mesh",
+            # Same per-tile port limit Neura mapped with.
+            "max_ports_per_tile": int(neura_per_cgra.get("max_ports_per_tile", 8)),
+        },
+        "tile_defaults": {"num_registers": 32, "fu_types": tile_fu_types},
+        "link_overrides": [
+            {k: ov[k] for k in link_keys if k in ov}
+            for ov in (neura_arch.get("link_overrides") or [])
+        ],
+    }
+    # Disabled tiles are left out of the fabric, as in the generated design.
+    # Every other tile gets the full FU list above.
+    absent_tiles = [
+        dict({k: ov.get(k, 0) for k in ("cgra_x", "cgra_y", "tile_x", "tile_y")}, existence=False)
+        for ov in (neura_arch.get("tile_overrides") or [])
+        if ov.get("existence", True) is False
+    ]
+    if absent_tiles:
+        vcgra_arch["tile_overrides"] = absent_tiles
+    vcgra_arch_text = yaml.safe_dump(vcgra_arch, sort_keys=True)
+    vcgra_arch_path = Path(out_path).parent / "vcgra_arch.yaml"
+    vcgra_arch_path.write_text(vcgra_arch_text)
+    param_cgra = ArchParser(str(vcgra_arch_path)).parse_cgras()[0][0]
+if uses_skip_links:
+    cgra_topology = "Template"
+else:
+    cgra_topology = "KingMesh" if uses_diag_links else "Mesh"
+# CgraTemplateRTL tiles always have 8 ports.
+num_tile_inports = num_tile_outports = 8 if (uses_diag_links or uses_skip_links) else 4
 num_fu_inports, num_fu_outports = 4, 2
 num_tiles = width * height
 
-DataType = mk_data(32, 1)
+DataType = mk_data(data_nbits, 1)
 DataAddrType = mk_bits(clog2(data_mem_size_global))
 RegIdxType = mk_bits(clog2(num_registers_per_reg_bank))
 CtrlType = mk_ctrl(num_fu_inports, num_fu_outports, num_tile_inports,
@@ -774,6 +884,7 @@ IntraCgraPktType = mk_intra_cgra_pkt(num_cgra_columns, num_cgra_rows, num_tiles,
 cfg = {
     "fu_list": fu_list, "width": width, "height": height, "ii": ii,
     "cgra_topology": cgra_topology,
+    "param_cgra": param_cgra,
     "num_cgra_columns": num_cgra_columns, "num_cgra_rows": num_cgra_rows,
     "ctrl_mem_size": ctrl_mem_size,
     "data_mem_size_global": data_mem_size_global,
@@ -793,7 +904,7 @@ cfg = {
 preload_pkts = [
     IntraCgraPktType(payload=CgraPayloadType(
         cmd=CMD_STORE_REQUEST,
-        data=DataType(v & 0xFFFFFFFF, 1),
+        data=DataType(v & data_mask, 1),
         data_addr=DataAddrType(addr)))
     for addr, v in enumerate(layout["initial_memory"])
 ]
@@ -813,6 +924,7 @@ factory = ScriptFactory(
     RegIdxType=RegIdxType, CtrlAddrType=CtrlAddrType,
     DataAddrType=DataAddrType, num_registers_per_reg_bank=num_registers_per_reg_bank,
     num_tile_ports=num_tile_inports,
+    port_maps=param_cgra.port_maps if param_cgra is not None else None,
 )
 per_tile = factory.makeVectorCGRAPkts()
 kernel_pkts = []
@@ -831,8 +943,12 @@ def _run_harness(use_verilator):
         th = Harness(cfg, preload_pkts + kernel_pkts, query_pkts, drain_cycles=16)
         if use_verilator:
             if cache_root is not None:
-                topo_tag = "" if cgra_topology == "Mesh" else f"_{cgra_topology.lower()}"
-                vdir = cache_root / f"cgra_{width}x{height}{topo_tag}_d{data_words}_c{ctrl_mem_size}"
+                if cgra_topology == "Template":
+                    # Each set of links is its own fabric.
+                    topo_tag = "_links" + hashlib.sha1(vcgra_arch_text.encode()).hexdigest()[:12]
+                else:
+                    topo_tag = "" if cgra_topology == "Mesh" else f"_{cgra_topology.lower()}"
+                vdir = cache_root / f"cgra_{width}x{height}{topo_tag}_w{data_nbits}_d{data_words}_c{ctrl_mem_size}"
                 vdir.mkdir(parents=True, exist_ok=True)
                 lock_fh = open(vdir / ".verilator.lock", "w")
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
@@ -869,9 +985,9 @@ def _run_harness(use_verilator):
         returned = False
         for rec in th.collector.records:
             if rec["cmd"] == CMD_LOAD_RESPONSE and rec["addr"] < len(mem):
-                mem[rec["addr"]] = to_int32(rec["data"])
+                mem[rec["addr"]] = to_signed(rec["data"])
             elif rec["cmd"] == CMD_COMPLETE:
-                ret_val = to_int32(rec["data"])
+                ret_val = to_signed(rec["data"])
                 returned = True
 
         done_flag = bool(th.done())
@@ -910,6 +1026,7 @@ else:
 res = {
     "simulator": "vectorcgra",
     "backend": used_backend,
+    "data_bitwidth": data_nbits,
     "fallback_reason": fallback_reason,
     "done": done_flag,
     "timed_out": not done_flag,
@@ -948,8 +1065,18 @@ def run_vectorcgra_rtl_simulation(
     timeout_seconds: int = 1200,
     backend: str = "auto",
     cache_dir: Optional[Path] = None,
+    arch_yaml: Optional[Path] = None,
+    data_bitwidth: int = 32,
 ) -> dict[str, Any]:
     """Runs patched_yaml on VectorCGRA CgraRTL in an isolated subprocess.
+
+    ``data_bitwidth`` is the datapath width of the hardware to simulate (8, 16
+    or 32); compare the result with ``compare_against_golden(...,
+    data_bitwidth=...)`` of the same width.
+
+    ``arch_yaml`` is the Neura ``architecture.yaml`` the kernel was mapped onto.
+    Kernels that use links between non-adjacent tiles need it: they run on
+    ``CgraTemplateRTL`` built with the same links.
 
     ``backend='auto'`` uses a shared Verilator build cache under ``cache_dir``
     when Verilator is available and the kernel uses only translatable FUs,
@@ -973,6 +1100,8 @@ def run_vectorcgra_rtl_simulation(
         str(max_cycles),
         str(backend or "auto"),
         str(cache_dir.resolve()) if cache_dir is not None else "",
+        str(Path(arch_yaml).resolve()) if arch_yaml is not None else "",
+        str(int(data_bitwidth)),
     ]
     proc = subprocess.Popen(
         cmd,

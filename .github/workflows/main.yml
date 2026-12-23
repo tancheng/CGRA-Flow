@@ -186,6 +186,12 @@ jobs:
         name: dataflow-e2e
         path: ${{github.workspace}}/dataflow/test/e2e
 
+    - name: Upload mlir-neura-opt for the RTL end-to-end job
+      uses: actions/upload-artifact@v4
+      with:
+        name: mlir-neura-opt
+        path: ${{github.workspace}}/dataflow/build/tools/mlir-neura-opt/mlir-neura-opt
+
   zeonica:
     needs: dataflow
     runs-on: ubuntu-22.04
@@ -226,3 +232,76 @@ jobs:
         fi
         echo "=== Run dynamic Zeonica FIR E2E from dataflow output: ${FIR_YAML} ==="
         (cd "${{github.workspace}}/test/zeonica_e2e" && ZEONICA_PROGRAM_YAML="${FIR_YAML}" go test -v -run TestFirFromNeuraCompiler .)
+
+  # Neura maps each kernel, VectorCGRA RTL runs it, and the result must match
+  # the C golden. Each submodule bump (Dependabot PR) runs this, so a dataflow
+  # or VectorCGRA change that breaks the combined flow is caught before merge.
+  rtl-e2e:
+    needs: dataflow
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # mesh: default 4x4 mesh. skip: 4x4 mesh whose middle columns are
+        # joined only by skip links, so the kernels run on CgraTemplateRTL.
+        arch: [mesh, skip]
+
+    steps:
+    - uses: actions/checkout@v3
+
+    - name: Git Submodule Update (dataflow benchmarks, VectorCGRA)
+      run: |
+        git submodule update --init dataflow VectorCGRA
+        git -C dataflow submodule update --init --recursive
+        git -C VectorCGRA submodule update --init
+
+    - name: Download pre-built LLVM for dataflow
+      env:
+        LLVM_RELEASE_URL: "https://github.com/tancheng/CGRA-Flow/releases/download/LLVM%406146a88/llvm-project-6146a88-prebuild.tar.xz"
+      run: |
+        mkdir -p ${{ github.workspace }}/llvm-project
+        wget -q ${LLVM_RELEASE_URL}
+        tar -xJf llvm-project-6146a88-prebuild.tar.xz -C ./llvm-project
+        rm llvm-project-6146a88-prebuild.tar.xz
+
+    - name: Download mlir-neura-opt
+      uses: actions/download-artifact@v4
+      with:
+        name: mlir-neura-opt
+        path: ${{github.workspace}}/dataflow/build/tools/mlir-neura-opt
+
+    - name: Set up Python 3.12.8 for VectorCGRA
+      uses: actions/setup-python@v4
+      with:
+        python-version: "3.12.8"
+
+    - name: Install Verilator for VectorCGRA
+      run: |
+        wget -q https://github.com/tancheng/pymtl-verilator/raw/master/verilator-travis-4.036.tar.gz
+        tar -C ${HOME} -xzf verilator-travis-4.036.tar.gz
+        echo "VERILATOR_ROOT=${HOME}/verilator" >> $GITHUB_ENV
+        echo "PYMTL_VERILATOR_INCLUDE_DIR=${HOME}/verilator/share/verilator/include" >> $GITHUB_ENV
+        echo "${HOME}/verilator/bin" >> $GITHUB_PATH
+
+    - name: Install dependencies for VectorCGRA
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y graphviz libffi-dev
+        python3 -m venv ${HOME}/venv
+        source ${HOME}/venv/bin/activate
+        pip install py==1.11.0 wheel
+        pip install -U git+https://github.com/pymtl/pymtl3.git@23b906c0
+        pip install -U git+https://github.com/cornell-brg/pymtl3-net.git@f843934
+        pip install "hypothesis<6.177" pytest py-markdown-table PyYAML
+
+    - name: Map with Neura, run on VectorCGRA RTL, compare with the C golden
+      working-directory: ${{github.workspace}}
+      env:
+        CGRA_FLOW_RTL_E2E: "1"
+        CGRA_FLOW_RTL_E2E_ARCHS: ${{ matrix.arch }}
+        CGRA_FLOW_RTL_E2E_KERNELS: fir,gemv
+        LLVM_DIR_ROOT: ${{github.workspace}}/llvm-project
+      run: |
+        chmod +x dataflow/build/tools/mlir-neura-opt/mlir-neura-opt
+        source ${HOME}/venv/bin/activate
+        pytest test/test_rtl_e2e.py -v -s --tb=short

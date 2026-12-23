@@ -39,6 +39,21 @@ DIRECTION_TO_DELTA: dict[str, tuple[int, int]] = {
     "SOUTHWEST": (-1, -1),
 }
 
+# Ports for links between non-adjacent tiles are named `X<dx>Y<dy>`
+# (e.g. `X2Y0`), matching `Architecture::getPortName` in Neura.
+_SKIP_PORT_RE = re.compile(r"^X(-?\d+)Y(-?\d+)$")
+
+
+def direction_to_delta(name: str) -> Optional[tuple[int, int]]:
+    """Return (dx, dy) for a directional operand name, or None."""
+    upper = name.upper()
+    if upper in DIRECTION_TO_DELTA:
+        return DIRECTION_TO_DELTA[upper]
+    match = _SKIP_PORT_RE.match(upper)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    return None
+
 NEURA_DFG_PASSES: tuple[str, ...] = (
     "--assign-accelerator",
     "--lower-llvm-to-neura",
@@ -575,7 +590,7 @@ def parse_instructions_yaml_to_schedule(
 
                     # Extract inter-tile link transfers from directional dst_operands.
                     for dst_op in dst_operands:
-                        delta = DIRECTION_TO_DELTA.get(dst_op.upper())
+                        delta = direction_to_delta(dst_op)
                         if delta is None:
                             continue
                         nx, ny = col + delta[0], row + delta[1]

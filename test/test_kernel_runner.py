@@ -8,6 +8,7 @@ import yaml
 from common.kernel_runner import (
     GUARD_WORD,
     compare_against_golden,
+    wrap_signed,
     infer_kernel_spec,
     patch_neura_yaml,
     run_c_golden,
@@ -111,3 +112,21 @@ def test_infer_kernel_spec_and_patch_yaml(tmp_path: Path) -> None:
         bad_cmp = compare_against_golden(spec, golden, {"return": 130, "memory": bad_mem, "cycles": 42})
         assert bad_cmp["passed"] is False
         assert len(bad_cmp["stray_writes"]) == 1
+
+        # A 16-bit datapath stores the guard word and results wrapped to 16 bits.
+        mem16 = [wrap_signed(v, 16) for v in golden["memory"]]
+        ok16 = compare_against_golden(spec, golden, {"return": 130, "memory": mem16, "cycles": 42},
+                                      data_bitwidth=16)
+        assert ok16["passed"] is True
+        # The full 32-bit image does not match what 16-bit hardware holds.
+        full = compare_against_golden(spec, golden, {"return": 130, "memory": list(golden["memory"]),
+                                                     "cycles": 42}, data_bitwidth=16)
+        assert full["passed"] is False
+
+
+def test_wrap_signed():
+    assert wrap_signed(0x13572468, 16) == 0x2468
+    assert wrap_signed(65536, 16) == 0
+    assert wrap_signed(0xFFFF, 16) == -1
+    assert wrap_signed(-1, 16) == -1
+    assert wrap_signed(127, 8) == 127 and wrap_signed(128, 8) == -128

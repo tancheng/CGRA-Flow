@@ -24,6 +24,13 @@ permissions:
   contents: read
   packages: write
 
+# Queue master builds so two merges in a row never push the same tag at once.
+# Other refs get their own group and only build (see `push` below), so a
+# branch dispatch can neither cancel a pending master run nor publish.
+concurrency:
+  group: local-web-ui-image-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-and-push:
     runs-on: ubuntu-24.04
@@ -43,16 +50,29 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push ghcr.io/tancheng/cgra-flow:local-web-ui
+      - name: Resolve the pinned VectorCGRA and dataflow commits
+        id: pins
         run: |
-          docker build \
-            --provenance=false \
-            --sbom=false \
-            --label "org.opencontainers.image.source=https://github.com/tancheng/CGRA-Flow" \
-            --label "org.opencontainers.image.description=CGRA-Flow local offline Web UI with full hardware/compiler toolchain" \
-            --build-arg VECTORCGRA_REF="$(git rev-parse HEAD:VectorCGRA)" \
-            --build-arg DATAFLOW_REF="$(git rev-parse HEAD:dataflow)" \
-            -f docker/Dockerfile.local-web-ui \
-            -t ghcr.io/tancheng/cgra-flow:local-web-ui \
-            .
-          docker push ghcr.io/tancheng/cgra-flow:local-web-ui
+          echo "vectorcgra=$(git rev-parse HEAD:VectorCGRA)" >> "$GITHUB_OUTPUT"
+          echo "dataflow=$(git rev-parse HEAD:dataflow)" >> "$GITHUB_OUTPUT"
+
+      # BuildKit pushes the layers itself. `docker build` + `docker push` on
+      # the runner's daemon failed every time with "unknown blob".
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push ghcr.io/tancheng/cgra-flow:local-web-ui
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.local-web-ui
+          push: ${{ github.ref == 'refs/heads/master' }}
+          provenance: false
+          sbom: false
+          tags: ghcr.io/tancheng/cgra-flow:local-web-ui
+          build-args: |
+            VECTORCGRA_REF=${{ steps.pins.outputs.vectorcgra }}
+            DATAFLOW_REF=${{ steps.pins.outputs.dataflow }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/tancheng/CGRA-Flow
+            org.opencontainers.image.description=CGRA-Flow local offline Web UI with full hardware/compiler toolchain

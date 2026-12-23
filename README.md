@@ -97,7 +97,7 @@ If you prefer to build the base toolchain image or the Local Web UI image locall
 docker build --platform linux/amd64 -f docker/Dockerfile -t cgra-flow:base .
 
 # Build and run the Local Web UI image (Intel/AMD x86_64 or Apple Silicon via --platform linux/amd64)
-docker build --platform linux/amd64 --build-arg VECTORCGRA_REF="$(git rev-parse HEAD:VectorCGRA)" -f docker/Dockerfile.local-web-ui -t cgra-flow:local-web-ui .
+docker build --platform linux/amd64 --build-arg VECTORCGRA_REF="$(git rev-parse HEAD:VectorCGRA)" --build-arg DATAFLOW_REF="$(git rev-parse HEAD:dataflow)" -f docker/Dockerfile.local-web-ui -t cgra-flow:local-web-ui .
 docker run --rm --platform linux/amd64 -p 127.0.0.1:8080:8080 cgra-flow:local-web-ui
 ```
 

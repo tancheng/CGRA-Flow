@@ -838,7 +838,9 @@ if uses_skip_links:
         "cgra_defaults": {
             "rows": height, "columns": width,
             "configMemSize": max(32, next_pow2(ii + 1)),
-            "base_topology": "mesh" if base_topology == "mesh" else "king_mesh",
+            # Same choice as the design exporter: VectorCGRA builds a ring
+            # inside a CGRA as a mesh.
+            "base_topology": "king_mesh" if base_topology == "king_mesh" else "mesh",
             # Same per-tile port limit Neura mapped with.
             "max_ports_per_tile": int(neura_per_cgra.get("max_ports_per_tile", 8)),
         },
@@ -848,6 +850,15 @@ if uses_skip_links:
             for ov in (neura_arch.get("link_overrides") or [])
         ],
     }
+    # Disabled tiles are left out of the fabric, as in the generated design.
+    # Every other tile gets the full FU list above.
+    absent_tiles = [
+        dict({k: ov.get(k, 0) for k in ("cgra_x", "cgra_y", "tile_x", "tile_y")}, existence=False)
+        for ov in (neura_arch.get("tile_overrides") or [])
+        if ov.get("existence", True) is False
+    ]
+    if absent_tiles:
+        vcgra_arch["tile_overrides"] = absent_tiles
     vcgra_arch_text = yaml.safe_dump(vcgra_arch, sort_keys=True)
     vcgra_arch_path = Path(out_path).parent / "vcgra_arch.yaml"
     vcgra_arch_path.write_text(vcgra_arch_text)

@@ -130,6 +130,32 @@ def test_portal_backend_recovers_stale_jobs_array_insert_and_storage(tmp_path: P
     assert resolved is not None and resolved.read_bytes() == b'{"ok":true}'
 
 
+def test_insert_refuses_an_id_that_already_exists(tmp_path: Path):
+    # A job's files live under its id, so a second run must not reuse it.
+    backend = PortalBackend(tmp_path)
+    for payload in ({"id": "local-default", "name": "again"},
+                    [{"id": "p2", "name": "a"}, {"id": "p2", "name": "b"}]):
+        try:
+            backend.query({"table": "projects", "op": "insert", "payload": payload})
+            raise AssertionError("Expected ValueError for a reused id")
+        except ValueError as e:
+            assert "already exists" in str(e)
+    ids = [p["id"] for p in backend.query({"table": "projects", "op": "select"})]
+    assert ids.count("local-default") == 1 and "p2" not in ids
+
+
+def test_rtl_verify_uses_the_width_the_mapping_was_exported_with(tmp_path: Path):
+    from web_ui.portal_backend import _mapped_data_bitwidth
+
+    arch = tmp_path / "architecture.yaml"
+    arch.write_text("link_defaults:\n  latency: 1\n  bandwidth: 32\n", encoding="utf-8")
+    assert _mapped_data_bitwidth(arch, 16) == 32
+    # Jobs without the file or the field use the project's setting.
+    assert _mapped_data_bitwidth(tmp_path / "missing.yaml", 16) == 16
+    arch.write_text("per_cgra_defaults: {rows: 4}\n", encoding="utf-8")
+    assert _mapped_data_bitwidth(arch, 16) == 16
+
+
 def test_http_server_portal_db_and_csrf_guards(tmp_path: Path):
     import urllib.error
 

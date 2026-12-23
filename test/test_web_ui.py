@@ -12,12 +12,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from web_ui.portal_backend import (
-    BENCHMARK_SOURCES,
-    PortalBackend,
-    portal_arch_to_neura_yaml,
-    portal_arch_to_vector_cgra_yaml,
-)
+from common.portal_arch import portal_arch_to_neura_yaml, portal_arch_to_vector_cgra_yaml
+from web_ui.portal_backend import BENCHMARK_SOURCES, PortalBackend
 from web_ui.server import create_server
 
 

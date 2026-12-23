@@ -22,9 +22,11 @@ permissions:
   contents: read
   packages: write
 
-# Queue builds so two merges in a row never push the same tag at once.
+# Queue master builds so two merges in a row never push the same tag at once.
+# Other refs get their own group and only build (see `push` below), so a
+# branch dispatch can neither cancel a pending master run nor publish.
 concurrency:
-  group: local-web-ui-image
+  group: local-web-ui-image-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -60,7 +62,7 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile.local-web-ui
-          push: true
+          push: ${{ github.ref == 'refs/heads/master' }}
           provenance: false
           sbom: false
           tags: ghcr.io/tancheng/cgra-flow:local-web-ui

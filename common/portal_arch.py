@@ -88,7 +88,7 @@ def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = Fa
 
     Exports disabled links and every same-CGRA link that is not between
     horizontally or vertically adjacent tiles: diagonals, which a mesh lacks,
-    and skip links between non-adjacent tiles.
+    and multi-hop links between non-adjacent tiles.
     """
     pe_lookup: dict[str, tuple[int, int, int, int]] = {}
     disabled_pes: set[str] = set()
@@ -131,7 +131,7 @@ def _extract_link_overrides(arch: dict[str, Any], *, single_cgra_only: bool = Fa
         if not is_disabled and not (same_cgra and not is_cardinal_neighbor):
             continue
         # VectorCGRA keeps a disabled tile's base links but cannot add a link to
-        # it, and Neura drops links to disabled tiles. So a diagonal or skip link
+        # it, and Neura drops links to disabled tiles. So a diagonal or multi-hop link
         # that touches a disabled tile is left out: it is never built and takes
         # no port.
         if not is_disabled and (str(src_id) in disabled_pes or str(dst_id) in disabled_pes):

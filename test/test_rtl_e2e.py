@@ -8,12 +8,12 @@ CGRA_FLOW_RTL_E2E=1, in its own CI job.
 
 Architectures:
 - mesh: the default 4x4 mesh.
-- skip: a 4x4 mesh whose columns 1 and 2 are joined only by skip links
+- multi_hop: a 4x4 mesh whose columns 1 and 2 are joined only by multi-hop links
   (x,y)<->(x+2,y), built through the Web UI export, so the mapping must use
   X<dx>Y<dy> ports and RTL runs on CgraTemplateRTL with port maps.
-- ring_skip: the same cut and skip links on a ring. VectorCGRA builds the ring
+- ring_multi_hop: the same cut and multi-hop links on a ring. VectorCGRA builds the ring
   as a mesh (Neura's ring is a subset of it), so RTL must not pick a king mesh.
-- skip_off: like skip, with tile (3,3) disabled. The skip link to it is left
+- multi_hop_tile_off: like multi_hop, with tile (3,3) disabled. The multi-hop link to it is left
   out and RTL is built without the tile.
 """
 
@@ -35,9 +35,9 @@ pytestmark = pytest.mark.skipif(
     reason="set CGRA_FLOW_RTL_E2E=1 to run the Neura + VectorCGRA RTL end-to-end tests",
 )
 
-ARCHS = os.environ.get("CGRA_FLOW_RTL_E2E_ARCHS", "mesh,skip,ring_skip,skip_off").split(",")
+ARCHS = os.environ.get("CGRA_FLOW_RTL_E2E_ARCHS", "mesh,multi_hop,ring_multi_hop,multi_hop_tile_off").split(",")
 KERNELS = os.environ.get("CGRA_FLOW_RTL_E2E_KERNELS", "fir,gemv").split(",")
-SKIP_PORT = re.compile(r"^X-?\d+Y-?\d+$")
+MULTI_HOP_PORT = re.compile(r"^X-?\d+Y-?\d+$")
 
 
 def _arch(kind: str) -> dict:
@@ -45,17 +45,17 @@ def _arch(kind: str) -> dict:
         return {"peId": f"pe-{x}-{y}", "direction": "link"}
 
     connections = []
-    if kind in ("skip", "ring_skip", "skip_off"):
+    if kind in ("multi_hop", "ring_multi_hop", "multi_hop_tile_off"):
         for y in range(4):
             connections.append({"source": pe(1, y), "destination": pe(2, y), "bidirectional": True, "disabled": True})
             for x in range(2):
                 connections.append({"source": pe(x, y), "destination": pe(x + 2, y), "bidirectional": True})
-    off = {(3, 3)} if kind == "skip_off" else set()
+    off = {(3, 3)} if kind == "multi_hop_tile_off" else set()
     return {
         "architecture": {
             "CGRAs": [{
                 "x": 0, "y": 0, "perCgraRows": 4, "perCgraColumns": 4,
-                "intraTopology": "Ring" if kind == "ring_skip" else "Mesh",
+                "intraTopology": "Ring" if kind == "ring_multi_hop" else "Mesh",
                 "PEs": [dict({"id": f"pe-{x}-{y}", "x": x, "y": y}, **({"disabled": True} if (x, y) in off else {}))
                         for y in range(4) for x in range(4)],
             }],
@@ -115,12 +115,12 @@ def test_neura_mapping_matches_c_golden_on_vectorcgra_rtl(arch_kind, kernel, com
                                   render_dfg_png=False)
     assert mapping.success, f"Neura mapping failed: {mapping.error_message}"
 
-    skip_ports = {o for o in _operands(mapping.instructions_yaml_path) if SKIP_PORT.match(o)}
+    multi_hop_ports = {o for o in _operands(mapping.instructions_yaml_path) if MULTI_HOP_PORT.match(o)}
     if arch_kind != "mesh":
-        # Columns 1 and 2 are only joined by skip links, so the mapping must use them.
-        assert skip_ports, "the mapping on the skip-link fabric uses no skip-link port"
+        # Columns 1 and 2 are only joined by multi-hop links, so the mapping must use them.
+        assert multi_hop_ports, "the mapping on the multi-hop fabric uses no multi-hop port"
     else:
-        assert not skip_ports
+        assert not multi_hop_ports
 
     spec = infer_kernel_spec(src, comp.ir_path, name)
     patched = tmp_path / "patched.yaml"
@@ -138,10 +138,10 @@ def test_neura_mapping_matches_c_golden_on_vectorcgra_rtl(arch_kind, kernel, com
         fabric = yaml.safe_load((tmp_path / "vcgra" / "vcgra_arch.yaml").read_text())
         assert fabric["cgra_defaults"]["base_topology"] == "mesh"
         absent = {(t["tile_x"], t["tile_y"]) for t in fabric.get("tile_overrides", []) if not t["existence"]}
-        assert absent == ({(3, 3)} if arch_kind == "skip_off" else set())
+        assert absent == ({(3, 3)} if arch_kind == "multi_hop_tile_off" else set())
     result = compare_against_golden(spec, golden, rtl, data_bitwidth=data_bitwidth)
     mismatches = [(a["name"], m) for a in result["arrays"] for m in a["mismatches"][:5]]
-    print(f"[{arch_kind}/{kernel}] II={mapping.compiled_ii} skip ports={sorted(skip_ports)} "
+    print(f"[{arch_kind}/{kernel}] II={mapping.compiled_ii} multi-hop ports={sorted(multi_hop_ports)} "
           f"width={data_bitwidth} backend={rtl.get('backend')} cycles={rtl.get('cycles')} passed={result['passed']}")
     assert result["passed"], (
         f"{kernel} on {arch_kind}: RTL does not match the C golden "

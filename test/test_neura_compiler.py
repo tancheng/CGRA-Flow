@@ -201,7 +201,7 @@ def test_parse_instructions_yaml_to_schedule():
     assert sched["links"]["2"]["6"] == [4]
 
 
-def test_skip_link_ports_in_link_schedule():
+def test_multi_hop_link_ports_in_link_schedule():
     assert direction_to_delta("X2Y0") == (2, 0)
     assert direction_to_delta("x-2y1") == (-2, 1)
     assert direction_to_delta("NORTHEAST") == (1, 1)

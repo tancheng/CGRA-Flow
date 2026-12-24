@@ -384,13 +384,13 @@ def _grid_arch(rows: int, cols: int, topology: str, connections: list[dict]) -> 
 
 def _conn(src: tuple[int, int], dst: tuple[int, int], bidirectional: bool = True) -> dict:
     return {
-        "source": {"peId": f"pe-{src[0]}-{src[1]}", "direction": "skip"},
-        "destination": {"peId": f"pe-{dst[0]}-{dst[1]}", "direction": "skip"},
+        "source": {"peId": f"pe-{src[0]}-{src[1]}", "direction": "multi_hop"},
+        "destination": {"peId": f"pe-{dst[0]}-{dst[1]}", "direction": "multi_hop"},
         "bidirectional": bidirectional,
     }
 
 
-def test_skip_links_are_exported_to_neura_and_vectorcgra():
+def test_multi_hop_links_are_exported_to_neura_and_vectorcgra():
     arch = _grid_arch(3, 3, "Mesh", [_conn((0, 0), (2, 0)), _conn((0, 1), (2, 1), bidirectional=False)])
 
     neura = portal_arch_to_neura_yaml(arch)
@@ -406,11 +406,11 @@ def test_skip_links_are_exported_to_neura_and_vectorcgra():
 
 def test_too_many_links_on_a_tile_is_rejected_at_export():
     # Mesh corner (0,0) of a 4x4: E and N are used and W/S are reserved, so
-    # four skip links fill its 8 ports and a fifth one does not fit.
-    skips = [_conn((0, 0), (2, 0)), _conn((0, 0), (0, 2)), _conn((0, 0), (2, 2)), _conn((0, 0), (3, 3))]
-    portal_arch_to_neura_yaml(_grid_arch(4, 4, "Mesh", skips))
+    # four multi-hop links fill its 8 ports and a fifth one does not fit.
+    multi_hops = [_conn((0, 0), (2, 0)), _conn((0, 0), (0, 2)), _conn((0, 0), (2, 2)), _conn((0, 0), (3, 3))]
+    portal_arch_to_neura_yaml(_grid_arch(4, 4, "Mesh", multi_hops))
 
-    arch = _grid_arch(4, 4, "Mesh", skips + [_conn((0, 0), (2, 1))])
+    arch = _grid_arch(4, 4, "Mesh", multi_hops + [_conn((0, 0), (2, 1))])
     for convert in (portal_arch_to_neura_yaml, portal_arch_to_vector_cgra_yaml):
         with pytest.raises(ValueError, match=r"Tile \(0, 0\) needs 9 ports"):
             convert(arch)
@@ -422,7 +422,7 @@ def test_port_limit_comes_from_the_architecture():
     assert portal_arch_to_neura_yaml(arch)["per_cgra_defaults"]["max_ports_per_tile"] == 8
     assert portal_arch_to_vector_cgra_yaml(arch)["cgra_defaults"]["max_ports_per_tile"] == 8
 
-    # maxPortsPerTile: 6 lets the mesh corner take two skip links, not three.
+    # maxPortsPerTile: 6 lets the mesh corner take two multi-hop links, not three.
     arch["architecture"]["maxPortsPerTile"] = 6
     assert portal_arch_to_neura_yaml(arch)["per_cgra_defaults"]["max_ports_per_tile"] == 6
     assert portal_arch_to_vector_cgra_yaml(arch)["cgra_defaults"]["max_ports_per_tile"] == 6
@@ -439,7 +439,7 @@ def test_port_limit_comes_from_the_architecture():
             portal_arch_to_neura_yaml(arch)
 
 
-def test_skip_link_to_a_disabled_tile_is_left_out():
+def test_multi_hop_link_to_a_disabled_tile_is_left_out():
     # Draw (0,0) -> (2,0), then disable (2,0). VectorCGRA cannot add a link to
     # a disabled tile and Neura drops it, so neither yaml carries it.
     arch = _grid_arch(3, 3, "Mesh", [_conn((0, 0), (2, 0))])
@@ -469,7 +469,7 @@ def test_port_limit_checks_cgras_the_ui_does_not_list():
 
 def test_tile_ports_use_each_cgra_size():
     # Corner (3,3) of a 4x4 king mesh uses W, S, SW and two reserved ports, so a
-    # skip link to (0,0) fits. Checked as a 5x5 tile it would need 9 ports.
+    # multi-hop link to (0,0) fits. Checked as a 5x5 tile it would need 9 ports.
     def cgra(cx: int, size: int, prefix: str) -> dict:
         return {
             "x": cx, "y": 0, "perCgraRows": size, "perCgraColumns": size, "intraTopology": "King_Mesh",
@@ -477,8 +477,8 @@ def test_tile_ports_use_each_cgra_size():
         }
 
     link = {
-        "source": {"peId": "b-3-3", "direction": "skip"},
-        "destination": {"peId": "b-0-0", "direction": "skip"},
+        "source": {"peId": "b-3-3", "direction": "multi_hop"},
+        "destination": {"peId": "b-0-0", "direction": "multi_hop"},
         "bidirectional": True,
     }
     arch = {"architecture": {"CGRAs": [cgra(0, 5, "a"), cgra(1, 4, "b")], "PEConnections": [link]}}
@@ -488,7 +488,7 @@ def test_tile_ports_use_each_cgra_size():
 
 def test_ring_counts_as_mesh_in_both_exporters():
     # A 5x5 ring is a mesh in VectorCGRA, so the center tile has four base
-    # ports and five skip links make nine, for both exporters.
+    # ports and five multi-hop links make nine, for both exporters.
     five = [_conn((2, 2), d, bidirectional=False) for d in [(0, 0), (4, 0), (0, 4), (4, 4), (0, 2)]]
     for convert in (portal_arch_to_neura_yaml, portal_arch_to_vector_cgra_yaml):
         with pytest.raises(ValueError, match=r"Tile \(2, 2\) needs 9 ports"):

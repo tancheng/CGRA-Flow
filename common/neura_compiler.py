@@ -41,7 +41,7 @@ DIRECTION_TO_DELTA: dict[str, tuple[int, int]] = {
 
 # Ports for links between non-adjacent tiles are named `X<dx>Y<dy>`
 # (e.g. `X2Y0`), matching `Architecture::getPortName` in Neura.
-_SKIP_PORT_RE = re.compile(r"^X(-?\d+)Y(-?\d+)$")
+_MULTI_HOP_PORT_RE = re.compile(r"^X(-?\d+)Y(-?\d+)$")
 
 
 def direction_to_delta(name: str) -> Optional[tuple[int, int]]:
@@ -49,7 +49,7 @@ def direction_to_delta(name: str) -> Optional[tuple[int, int]]:
     upper = name.upper()
     if upper in DIRECTION_TO_DELTA:
         return DIRECTION_TO_DELTA[upper]
-    match = _SKIP_PORT_RE.match(upper)
+    match = _MULTI_HOP_PORT_RE.match(upper)
     if match:
         return int(match.group(1)), int(match.group(2))
     return None

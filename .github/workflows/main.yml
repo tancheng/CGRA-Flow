@@ -242,11 +242,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # See test/test_rtl_e2e.py. mesh: default 4x4 mesh. multi_hop: 4x4
-        # mesh whose middle columns are joined only by multi-hop links, so the
-        # kernels run on CgraTemplateRTL. ring_multi_hop: the same on a ring.
-        # multi_hop_tile_off: multi_hop with tile (3,3) disabled.
-        arch: [mesh, multi_hop, ring_multi_hop, multi_hop_tile_off]
+        # See test/test_rtl_e2e.py. mesh: default 4x4 mesh. express: 4x4
+        # mesh whose middle columns are joined only by express links, so the
+        # kernels run on CgraTemplateRTL. ring_express: the same on a ring.
+        # express_tile_off: express with tile (3,3) disabled.
+        arch: [mesh, express, ring_express, express_tile_off]
 
     steps:
     - uses: actions/checkout@v3

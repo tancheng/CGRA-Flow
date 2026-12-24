@@ -8,7 +8,7 @@ tiles have.
 A tile has that many data ports. It uses one port per neighbor offset it links to (in
 either direction), and the cardinal ports facing the CGRA edge are reserved for
 the data memory and inter-CGRA connections. Links between non-adjacent tiles
-("multi-hop links") can only take the remaining ports. Neura (`Architecture::
+("express links") can only take the remaining ports. Neura (`Architecture::
 verifyTilePorts`) and VectorCGRA (`ParamCGRA.finalizeLinks`) apply the same rule,
 so a design is rejected the same way when it is exported, mapped, or simulated.
 

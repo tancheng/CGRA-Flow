@@ -1,0 +1,48 @@
+# Merge a Dependabot submodule bump once the whole "build" workflow (unit
+# tests, dataflow, zeonica and every rtl-e2e arch) has passed on it.
+#
+# The merge uses AUTOMERGE_TOKEN (a personal token) instead of GITHUB_TOKEN:
+# a push made with GITHUB_TOKEN does not start other workflows, so master's
+# "build" and the local web UI image would not run after the merge.
+name: dependabot-automerge
+
+on:
+  workflow_run:
+    workflows: [ "build" ]
+    types: [ completed ]
+
+permissions:
+  contents: read
+
+jobs:
+  merge:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]'
+    runs-on: ubuntu-22.04
+    steps:
+    - name: Merge the PR if it still points at the tested commit
+      env:
+        GH_TOKEN: ${{ secrets.AUTOMERGE_TOKEN }}
+        REPO: ${{ github.repository }}
+        HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      run: |
+        set -euo pipefail
+        if [ -z "$GH_TOKEN" ]; then
+          echo "::error::AUTOMERGE_TOKEN is not set"
+          exit 1
+        fi
+        case "$HEAD_BRANCH" in
+          dependabot/submodules/*) ;;
+          *) echo "Not a submodule bump: $HEAD_BRANCH"; exit 0 ;;
+        esac
+        pr=$(gh pr list -R "$REPO" --head "$HEAD_BRANCH" --state open \
+               --json number,author,headRefOid \
+               -q ".[] | select(.author.login == \"app/dependabot\" and .headRefOid == \"$HEAD_SHA\") | .number")
+        if [ -z "$pr" ]; then
+          echo "No open Dependabot PR at $HEAD_SHA (closed or pushed since)."
+          exit 0
+        fi
+        gh pr merge "$pr" -R "$REPO" --merge --match-head-commit "$HEAD_SHA"

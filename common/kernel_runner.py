@@ -597,7 +597,7 @@ out_path = str(Path(sys.argv[4]).resolve())
 max_cycles = int(sys.argv[5])
 req_backend = sys.argv[6] if len(sys.argv) > 6 else "auto"
 cache_root = Path(sys.argv[7]).resolve() if len(sys.argv) > 7 and sys.argv[7] else None
-# Neura architecture.yaml the kernel was mapped onto; needed for multi-hop links.
+# Neura architecture.yaml the kernel was mapped onto; needed for express links.
 arch_path = Path(sys.argv[8]).resolve() if len(sys.argv) > 8 and sys.argv[8] else None
 # Datapath width of the generated hardware (8, 16 or 32).
 data_nbits = int(sys.argv[9]) if len(sys.argv) > 9 and sys.argv[9] else 32
@@ -696,7 +696,7 @@ class Harness(Component):
 
         param = cfg["param_cgra"]
         if param is not None:
-            # Multi-hop links: build the fabric from the architecture's tiles and links.
+            # Express links: build the fabric from the architecture's tiles and links.
             s.dut = CgraTemplateRTL(
                 cfg["CgraPayloadType"],
                 cfg["num_cgra_rows"], cfg["num_cgra_columns"],
@@ -804,12 +804,12 @@ uses_diag_links = any(
     for op in inst.get("operations", [])
     for o in (op.get("src_operands", []) + op.get("dst_operands", []))
 )
-# Ports named "X<dx>Y<dy>" lead to non-adjacent tiles (multi-hop links). CgraRTL
+# Ports named "X<dx>Y<dy>" lead to non-adjacent tiles (express links). CgraRTL
 # only wires a mesh or king mesh, so those kernels run on CgraTemplateRTL built
 # from the same architecture Neura mapped onto.
-_multi_hop_port_re = re.compile(r"^X-?\d+Y-?\d+$")
-uses_multi_hop_links = any(
-    _multi_hop_port_re.match(str(o.get("operand", "")).upper())
+_express_port_re = re.compile(r"^X-?\d+Y-?\d+$")
+uses_express_links = any(
+    _express_port_re.match(str(o.get("operand", "")).upper())
     for core in arr.get("cores", [])
     for entry in core.get("entries", [])
     for inst in entry.get("instructions", [])
@@ -818,12 +818,12 @@ uses_multi_hop_links = any(
 )
 param_cgra = None
 vcgra_arch_text = ""
-if uses_multi_hop_links:
+if uses_express_links:
     if arch_path is None or not arch_path.is_file():
         sys.exit("The kernel uses links between non-adjacent tiles, but no architecture "
                  "file was given to build them in RTL.")
     if "GEP_2D" in opcodes:
-        sys.exit("GEP_2D is not supported on architectures with multi-hop links yet.")
+        sys.exit("GEP_2D is not supported on architectures with express links yet.")
     neura_arch = yaml.safe_load(arch_path.read_text()) or {}
     neura_per_cgra = neura_arch.get("per_cgra_defaults") or {}
     base_topology = str(neura_per_cgra.get("base_topology", "mesh")).lower()
@@ -863,12 +863,12 @@ if uses_multi_hop_links:
     vcgra_arch_path = Path(out_path).parent / "vcgra_arch.yaml"
     vcgra_arch_path.write_text(vcgra_arch_text)
     param_cgra = ArchParser(str(vcgra_arch_path)).parse_cgras()[0][0]
-if uses_multi_hop_links:
+if uses_express_links:
     cgra_topology = "Template"
 else:
     cgra_topology = "KingMesh" if uses_diag_links else "Mesh"
 # CgraTemplateRTL tiles always have 8 ports.
-num_tile_inports = num_tile_outports = 8 if (uses_diag_links or uses_multi_hop_links) else 4
+num_tile_inports = num_tile_outports = 8 if (uses_diag_links or uses_express_links) else 4
 num_fu_inports, num_fu_outports = 4, 2
 num_tiles = width * height
 

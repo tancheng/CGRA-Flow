@@ -45,11 +45,12 @@ RUN cd /WORK_REPO/CGRA-Flow/zeonica \
     && go build -o /usr/local/bin/zeonica-runner /WORK_REPO/CGRA-Flow/tools/zeonica_runner/main.go
 # Pin VectorCGRA to CGRA-Flow's submodule commit (pass
 # --build-arg VECTORCGRA_REF=$(git rev-parse HEAD:VectorCGRA)) and update upstream
-# pymtl3/pymtl3-net for 8/16/32-bit, parameterized FP FUs, and 1D multi-CGRA support.
+# pymtl3/pymtl3-net for 8/16/32-bit, parameterized FP FUs, 1D multi-CGRA support,
+# and the credit-based multi-VC mesh (MeshNetworkCreditRTL, VectorCGRA#401).
 ARG VECTORCGRA_REF=master
 RUN /WORK_REPO/venv/bin/pip install --no-cache-dir \
         git+https://github.com/pymtl/pymtl3.git@23b906c0 \
-        git+https://github.com/cornell-brg/pymtl3-net.git@f843934 \
+        git+https://github.com/cornell-brg/pymtl3-net.git@c7b3d11 \
     && git -C /WORK_REPO/CGRA-Flow/VectorCGRA fetch --depth 1 origin "${VECTORCGRA_REF}" \
     && git -C /WORK_REPO/CGRA-Flow/VectorCGRA checkout --force FETCH_HEAD
 # Pin the Neura compiler (dataflow) to CGRA-Flow's submodule commit (pass

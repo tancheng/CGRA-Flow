@@ -84,7 +84,10 @@ func TestFirFromNeuraCompiler(t *testing.T) {
 		t.Fatalf("compiled program %q has no RETURN_VALUE operation", programPath)
 	}
 
+	// Before coredac/neura#394, Neura wrote these arguments as arg0 and arg2.
 	patchGEPArgs(&root, map[string]string{
+		"ptr0": fmt.Sprintf("#%d", firInputBase),
+		"ptr2": fmt.Sprintf("#%d", firCoeffBase),
 		"arg0": fmt.Sprintf("#%d", firInputBase),
 		"arg2": fmt.Sprintf("#%d", firCoeffBase),
 	})

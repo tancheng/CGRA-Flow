@@ -49,7 +49,7 @@ RUN wget https://github.com/tancheng/pymtl-verilator/raw/master/verilator-travis
 RUN python3.11 -m venv /WORK_REPO/venv \
     && source /WORK_REPO/venv/bin/activate \
     && pip3 install --no-cache-dir py==1.11.0 wheel py-markdown-table pillow PyYAML "lit==18.1.8" requests \
-    && pip3 install --no-cache-dir -U git+https://github.com/pymtl/pymtl3.git@23b906c0 git+https://github.com/cornell-brg/pymtl3-net.git@f843934 \
+    && pip3 install --no-cache-dir -U git+https://github.com/pymtl/pymtl3.git@23b906c0 git+https://github.com/cornell-brg/pymtl3-net.git@c7b3d11 \
     && rm -rf /root/.cache/pip
 
 # Download and extract pre-built LLVM.

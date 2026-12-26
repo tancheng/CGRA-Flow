@@ -62,7 +62,7 @@ jobs:
         pip install py==1.11.0
         pip install wheel
         pip install -U git+https://github.com/pymtl/pymtl3.git@23b906c0
-        pip install -U git+https://github.com/cornell-brg/pymtl3-net.git@f843934
+        pip install -U git+https://github.com/cornell-brg/pymtl3-net.git@c7b3d11
         pip install "hypothesis<6.177"  # 6.177+ breaks pymtl3 hypothesis integration (ConjectureData.draw label kwarg)
         pip install pytest
         pip install py-markdown-table
@@ -293,7 +293,7 @@ jobs:
         source ${HOME}/venv/bin/activate
         pip install py==1.11.0 wheel
         pip install -U git+https://github.com/pymtl/pymtl3.git@23b906c0
-        pip install -U git+https://github.com/cornell-brg/pymtl3-net.git@f843934
+        pip install -U git+https://github.com/cornell-brg/pymtl3-net.git@c7b3d11
         pip install "hypothesis<6.177" pytest py-markdown-table PyYAML
 
     - name: Map with Neura, run on VectorCGRA RTL, compare with the C golden

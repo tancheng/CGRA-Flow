@@ -45,4 +45,37 @@ jobs:
           echo "No open Dependabot PR at $HEAD_SHA (closed or pushed since)."
           exit 0
         fi
-        gh pr merge "$pr" -R "$REPO" --merge --match-head-commit "$HEAD_SHA"
+        # Several bumps can pass "build" within seconds of each other. The
+        # first merge then moves master, and GitHub rejects the others with
+        # "Base branch was modified" (or "not mergeable" while it recomputes
+        # mergeability). Retry those with growing waits; fail at once on any
+        # other error, such as a token without permission.
+        for attempt in 1 2 3 4 5; do
+          info=$(gh pr view "$pr" -R "$REPO" \
+                   --json state,headRefOid -q '"\(.state) \(.headRefOid)"')
+          read -r state head <<<"$info"
+          if [ "$state" = MERGED ]; then
+            echo "PR #$pr is already merged."
+            exit 0
+          fi
+          if [ "$state" != OPEN ] || [ "$head" != "$HEAD_SHA" ]; then
+            echo "PR #$pr is $state at $head, no longer the tested $HEAD_SHA; not merging."
+            exit 0
+          fi
+          if out=$(gh pr merge "$pr" -R "$REPO" --merge --match-head-commit "$HEAD_SHA" 2>&1); then
+            echo "$out"
+            echo "Merged PR #$pr on attempt $attempt."
+            exit 0
+          fi
+          echo "$out"
+          if ! grep -qiE 'base branch was modified|not mergeable' <<<"$out"; then
+            echo "::error::Merging PR #$pr failed for a reason a retry will not fix."
+            exit 1
+          fi
+          [ "$attempt" -eq 5 ] && break
+          wait=$(( attempt * 20 + RANDOM % 10 ))
+          echo "Attempt $attempt lost a race with another merge; retrying in ${wait}s."
+          sleep "$wait"
+        done
+        echo "::error::PR #$pr still could not be merged after 5 attempts."
+        exit 1

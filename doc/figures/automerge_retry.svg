@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="470" viewBox="0 0 980 470" font-family="Times New Roman, Times, serif">
+<rect width="100%" height="100%" fill="white"/>
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#444"/></marker>
+<marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#c62828"/></marker></defs>
+<text x="490.0" y="30" font-size="22" font-weight="bold" text-anchor="middle">dependabot-automerge: three bumps pass "build" at nearly the same time</text>
+<rect x="15" y="50" width="460" height="400" rx="10" fill="#fafafa" stroke="#999"/>
+<text x="245" y="80" font-size="20" font-weight="bold" text-anchor="middle" fill="#333">Before</text>
+<rect x="30" y="120" width="130" height="44" rx="6" fill="#e3f2fd" stroke="#1565c0"/>
+<text x="95" y="140" font-size="15" text-anchor="middle">#154 VectorCGRA</text>
+<text x="95" y="157" font-size="13" text-anchor="middle" fill="#1565c0">build ✓</text>
+<line x1="160" y1="142" x2="205" y2="142" stroke="#444" stroke-width="1.6" marker-end="url(#ar)"/>
+<rect x="207" y="120" width="250" height="44" rx="6" fill="#e8f5e9" stroke="#2e7d32"/>
+<text x="332" y="140" font-size="15" text-anchor="middle">merge → merged</text>
+<text x="332" y="157" font-size="13" text-anchor="middle" fill="#2e7d32">first one wins, master moves</text>
+<rect x="30" y="225" width="130" height="44" rx="6" fill="#e3f2fd" stroke="#1565c0"/>
+<text x="95" y="245" font-size="15" text-anchor="middle">#153 zeonica</text>
+<text x="95" y="262" font-size="13" text-anchor="middle" fill="#1565c0">build ✓</text>
+<line x1="160" y1="247" x2="205" y2="247" stroke="#444" stroke-width="1.6" marker-end="url(#ar)"/>
+<rect x="207" y="225" width="250" height="44" rx="6" fill="#ffebee" stroke="#999"/>
+<text x="332" y="245" font-size="15" text-anchor="middle">merge → "Base branch was modified"</text>
+<text x="332" y="262" font-size="13" text-anchor="middle" fill="#555">job fails, PR stays open (manual re-run)</text>
+<rect x="30" y="330" width="130" height="44" rx="6" fill="#e3f2fd" stroke="#1565c0"/>
+<text x="95" y="350" font-size="15" text-anchor="middle">#155 dataflow</text>
+<text x="95" y="367" font-size="13" text-anchor="middle" fill="#1565c0">build ✓</text>
+<line x1="160" y1="352" x2="205" y2="352" stroke="#444" stroke-width="1.6" marker-end="url(#ar)"/>
+<rect x="207" y="330" width="250" height="44" rx="6" fill="#ffebee" stroke="#999"/>
+<text x="332" y="350" font-size="15" text-anchor="middle">merge → "Base branch was modified"</text>
+<text x="332" y="367" font-size="13" text-anchor="middle" fill="#555">job fails, PR stays open (manual re-run)</text>
+<text x="245" y="430" font-size="14" text-anchor="middle" fill="#555">Nothing re-triggers the job: the PR waits for a new bump or a human.</text>
+<rect x="505" y="50" width="460" height="400" rx="10" fill="#fafafa" stroke="#999"/>
+<text x="735" y="80" font-size="20" font-weight="bold" text-anchor="middle" fill="#c62828">After (this PR)</text>
+<rect x="520" y="120" width="130" height="44" rx="6" fill="#e3f2fd" stroke="#1565c0"/>
+<text x="585" y="140" font-size="15" text-anchor="middle">#154 VectorCGRA</text>
+<text x="585" y="157" font-size="13" text-anchor="middle" fill="#1565c0">build ✓</text>
+<line x1="650" y1="142" x2="695" y2="142" stroke="#444" stroke-width="1.6" marker-end="url(#ar)"/>
+<rect x="697" y="120" width="250" height="44" rx="6" fill="#e8f5e9" stroke="#2e7d32"/>
+<text x="822" y="140" font-size="15" text-anchor="middle">merge → merged</text>
+<text x="822" y="157" font-size="13" text-anchor="middle" fill="#2e7d32">first one wins, master moves</text>
+<rect x="520" y="225" width="130" height="44" rx="6" fill="#e3f2fd" stroke="#1565c0"/>
+<text x="585" y="245" font-size="15" text-anchor="middle">#153 zeonica</text>
+<text x="585" y="262" font-size="13" text-anchor="middle" fill="#1565c0">build ✓</text>
+<line x1="650" y1="247" x2="695" y2="247" stroke="#444" stroke-width="1.6" marker-end="url(#ar)"/>
+<rect x="697" y="219" width="250" height="60" rx="6" fill="#fff" stroke="#c62828" stroke-width="2"/>
+<text x="822" y="239" font-size="15" text-anchor="middle">"Base branch was modified"</text>
+<text x="822" y="257" font-size="14" text-anchor="middle" fill="#c62828">→ re-check PR, wait 20–90 s, retry</text>
+<text x="822" y="274" font-size="13" text-anchor="middle" fill="#2e7d32">→ merged (up to 5 attempts)</text>
+<rect x="520" y="330" width="130" height="44" rx="6" fill="#e3f2fd" stroke="#1565c0"/>
+<text x="585" y="350" font-size="15" text-anchor="middle">#155 dataflow</text>
+<text x="585" y="367" font-size="13" text-anchor="middle" fill="#1565c0">build ✓</text>
+<line x1="650" y1="352" x2="695" y2="352" stroke="#444" stroke-width="1.6" marker-end="url(#ar)"/>
+<rect x="697" y="324" width="250" height="60" rx="6" fill="#fff" stroke="#c62828" stroke-width="2"/>
+<text x="822" y="344" font-size="15" text-anchor="middle">"Base branch was modified"</text>
+<text x="822" y="362" font-size="14" text-anchor="middle" fill="#c62828">→ re-check PR, wait 20–90 s, retry</text>
+<text x="822" y="379" font-size="13" text-anchor="middle" fill="#2e7d32">→ merged (up to 5 attempts)</text>
+<text x="735" y="430" font-size="14" text-anchor="middle" fill="#555">Other errors (e.g. token lacks permission) still fail at once.</text>
+</svg>

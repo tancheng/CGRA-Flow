@@ -15,7 +15,9 @@ from common.kernel_runner import (
 )
 
 
-def test_infer_kernel_spec_and_patch_yaml(tmp_path: Path) -> None:
+# Before coredac/neura#394, Neura wrote every argument as argN.
+@pytest.mark.parametrize("out_name, alpha_name", [("ptr2", "val3"), ("arg2", "arg3")])
+def test_infer_kernel_spec_and_patch_yaml(tmp_path: Path, out_name: str, alpha_name: str) -> None:
     src = tmp_path / "my_axpy.cpp"
     src.write_text(
         "int my_axpy(const int* a, const int* b, int* out, int alpha) {\n"
@@ -71,11 +73,11 @@ def test_infer_kernel_spec_and_patch_yaml(tmp_path: Path) -> None:
                                     "operations": [
                                         {
                                             "opcode": "GEP",
-                                            "src_operands": [{"operand": "arg2"}, {"operand": "$0"}],
+                                            "src_operands": [{"operand": out_name}, {"operand": "$0"}],
                                         },
                                         {
                                             "opcode": "MUL",
-                                            "src_operands": [{"operand": "$0"}, {"operand": "arg3"}],
+                                            "src_operands": [{"operand": "$0"}, {"operand": alpha_name}],
                                         },
                                     ]
                                 }

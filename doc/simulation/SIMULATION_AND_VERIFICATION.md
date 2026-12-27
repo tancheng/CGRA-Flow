@@ -20,7 +20,7 @@ flowchart LR
     NEURA --> YAML["tmp-generated-instructions.yaml"]
     SRC --> IR["kernel-full.ll"]
     IR --> SPEC["Infer signature + build memory image"]
-    YAML --> PATCH["Patch argN with base addresses / scalar values"]
+    YAML --> PATCH["Patch ptrN / valN with base addresses / scalar values"]
     SPEC --> PATCH
     SPEC --> GOLDEN["Native C/C++ Golden (clang, -fwrapv)"]
     PATCH --> ZEO["Zeonica simulation + trace"]
@@ -32,7 +32,7 @@ flowchart LR
 
 1. **Signature inference**: `common/kernel_runner.py` reads the kernel's `define` line in `kernel-full.ll` (C++ names are demangled) to find pointer and scalar arguments.
 2. **Memory image**: each pointer argument gets its own array in one word-addressed shared memory, separated by guard words (`0x13572468`). Any write to a guard word is reported as a stray write.
-3. **Argument patching**: symbolic `arg0..argN` operands in the mapped YAML are replaced with the array base addresses or scalar values.
+3. **Argument patching**: symbolic operands in the mapped YAML are replaced with concrete values: `ptrN` with the base address of an array and `valN` with a scalar, where N is the position of the argument.
 4. **Golden**: the original source is compiled natively and run on the same memory image.
 5. **Comparison**: every array word, every guard word, and the return value must match. The UI shows `PASS vs C Golden` or the first mismatching words.
 

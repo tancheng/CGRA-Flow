@@ -12,6 +12,8 @@ on:
       - "tools/cmake/**"
       - "docker/Dockerfile.local-web-ui"
       - "VectorCGRA"
+      - "dataflow"
+      - "tools/cmake/**"
       - "docker/config.mk"
       - "docker/constraint.sdc"
       - "test/test_web_ui.py"
@@ -48,9 +50,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Resolve the pinned VectorCGRA commit
+      - name: Resolve the pinned VectorCGRA and dataflow commits
         id: pins
-        run: echo "vectorcgra=$(git rev-parse HEAD:VectorCGRA)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "vectorcgra=$(git rev-parse HEAD:VectorCGRA)" >> "$GITHUB_OUTPUT"
+          echo "dataflow=$(git rev-parse HEAD:dataflow)" >> "$GITHUB_OUTPUT"
 
       # BuildKit pushes the layers itself. `docker build` + `docker push` on
       # the runner's daemon failed every time with "unknown blob".
@@ -68,6 +72,7 @@ jobs:
           tags: ghcr.io/tancheng/cgra-flow:local-web-ui
           build-args: |
             VECTORCGRA_REF=${{ steps.pins.outputs.vectorcgra }}
+            DATAFLOW_REF=${{ steps.pins.outputs.dataflow }}
           labels: |
             org.opencontainers.image.source=https://github.com/tancheng/CGRA-Flow
             org.opencontainers.image.description=CGRA-Flow local offline Web UI with full hardware/compiler toolchain

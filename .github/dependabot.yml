@@ -13,6 +13,13 @@ updates:
       - dependency-name: "VectorCGRA"
       - dependency-name: "dataflow"
       - dependency-name: "zeonica"
+    # Dependabot waits 3 days before offering a new version unless a
+    # cooldown is set, so a busy submodule (every commit younger than 3 days)
+    # never got a PR. Take the newest commit right away; the full CI on the
+    # PR is the gate.
+    cooldown:
+      default-days: 1
+      exclude: ["*"]
     commit-message:
       prefix: "chore(submodule)"
     open-pull-requests-limit: 3

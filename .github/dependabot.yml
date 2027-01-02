@@ -5,9 +5,11 @@ version: 2
 updates:
   - package-ecosystem: "gitsubmodule"
     directory: "/"
+    # Use cron instead of "daily" (which skips weekends) so Sunday runs too;
+    # only Saturday is skipped.
     schedule:
-      interval: "daily"
-      time: "08:00"
+      interval: "cron"
+      cronjob: "0 8 * * 0-5"
       timezone: "America/New_York"
     allow:
       - dependency-name: "VectorCGRA"
